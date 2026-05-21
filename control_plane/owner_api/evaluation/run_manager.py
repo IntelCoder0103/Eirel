@@ -294,7 +294,13 @@ class RunManager:
         evaluation_bundles = dict(metadata.get("evaluation_bundles", {}) or {})
         bundle_payload = evaluation_bundles.get(family_id)
         bundle_metadata = dict(bundle_payload.get("metadata", {}) or {}) if isinstance(bundle_payload, dict) else {}
-        if not isinstance(bundle_payload, dict) or not isinstance(bundle_metadata.get("dataset_generator"), dict):
+        # Cache-hit when the bundle was already built for this run/family.
+        # The original sentinel here was ``bundle_metadata.dataset_generator``,
+        # but eirel-eval-pool-rendered bundles don't carry that field — so
+        # every claim hit cache-miss and re-ran the RAG corpus indexer
+        # (~5s × N corpora), starving validator claims at their read-timeout.
+        # Treat "has tasks" as the readiness signal instead.
+        if not isinstance(bundle_payload, dict) or not bundle_payload.get("tasks"):
             bundle_payload = self._build_run_evaluation_bundle(
                 run=run,
                 family_id=family_id,

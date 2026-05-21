@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -15,7 +17,32 @@ from control_plane.owner_api.schemas import (
 )
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["evaluation-tasks"])
+
+# Per-family deduplication for the background reconcile fired from
+# the claim hot path. Reconciling per-claim used to block the validator's
+# read-timeout when miner pods were being recovered; now we kick it off
+# in the background and skip if one is already running for this family.
+_RECONCILE_IN_FLIGHT: set[str] = set()
+
+
+def _schedule_family_reconcile(
+    services: ManagedOwnerServices, family_id: str,
+) -> None:
+    if family_id in _RECONCILE_IN_FLIGHT:
+        return
+    _RECONCILE_IN_FLIGHT.add(family_id)
+
+    async def _runner() -> None:
+        try:
+            await services.reconcile_family_deployments(family_id=family_id)
+        except Exception:
+            logger.exception("background family reconcile failed: %s", family_id)
+        finally:
+            _RECONCILE_IN_FLIGHT.discard(family_id)
+
+    asyncio.create_task(_runner())
 
 
 @router.post("/v1/families/{family_id}/tasks/claim", response_model=TaskClaimResponse)
@@ -48,12 +75,12 @@ async def claim_tasks(
             base_url=str(request.base_url).rstrip("/"),
         )
 
-    # Ensure deployments are running for pinned targets (outside DB session
-    # so the snapshot is committed and visible to reconciliation).
-    try:
-        await services.reconcile_family_deployments(family_id=family_id)
-    except Exception:
-        pass  # best-effort; validators will retry on next poll
+    # Ensure deployments are running for pinned targets, but do it in
+    # the background so the validator's claim POST isn't held up by
+    # k8s reconcile work (pod recover/start can take >60s and previously
+    # made the claim time out at the validator's read deadline).
+    # Per-family dedup avoids piling up concurrent reconciles.
+    _schedule_family_reconcile(services, family_id)
 
     with services.db.sessionmaker() as session:
         claimed = services.evaluation_tasks.claim_tasks(
