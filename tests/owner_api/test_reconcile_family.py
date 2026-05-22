@@ -8,8 +8,11 @@ from shared.common.config import Settings, reset_settings
 from shared.common.database import Database
 from shared.common.models import (
     DeploymentScoreRecord,
+    EpochTargetSnapshot,
     EvaluationRun,
     ManagedDeployment,
+    TaskEvaluation,
+    TaskMinerResult,
 )
 from shared.common.artifacts import create_artifact_store
 from control_plane.owner_api.managed import ManagedOwnerServices
@@ -202,3 +205,67 @@ async def test_reconcile_family_promotes_standby_when_active_retires(make_servic
     with services.db.sessionmaker() as session:
         dep_b = session.get(ManagedDeployment, dep_b_id)
         assert dep_b.is_active is True
+
+
+# -- test_candidate_keep_excludes_fully_evaluated_pod ---------------
+#
+# Regression: a fully-evaluated ("done") pod that the drain pass parked
+# in standby_cold must not be resurrected by the runtime keep-set.
+# Pinning every open-snapshot member used to restart it, re-occupying
+# the slot so pending_capacity miners were never admitted.
+
+
+def _snap_member(hk: str, dep_id: str, sub_id: str) -> dict:
+    return {"hotkey": hk, "metadata": {"deployment_id": dep_id, "submission_id": sub_id}}
+
+
+async def test_candidate_keep_excludes_fully_evaluated_pod(make_services):
+    services = make_services()
+    fam = "general_chat"
+
+    with services.db.sessionmaker() as session:
+        # done pod: fully evaluated, already drained to standby_cold.
+        session.add(ManagedDeployment(
+            id="dep-done", submission_id="sub-done", miner_hotkey="hk-done",
+            family_id=fam, deployment_revision="rev-done", image_ref="img",
+            endpoint="http://done", status="standby_cold",
+            health_status="standby_cold",
+        ))
+        # live pod: still owes tasks, actively serving eval.
+        session.add(ManagedDeployment(
+            id="dep-live", submission_id="sub-live", miner_hotkey="hk-live",
+            family_id=fam, deployment_revision="rev-live", image_ref="img",
+            endpoint="http://live", status="deployed_for_eval",
+            health_status="healthy",
+        ))
+        session.add(EpochTargetSnapshot(
+            run_id="run-1", family_id=fam, benchmark_version="v1",
+            rubric_version="v1", judge_model="j", status="open",
+            frozen_validator_stakes_json={},
+            members_json=[
+                _snap_member("hk-done", "dep-done", "sub-done"),
+                _snap_member("hk-live", "dep-live", "sub-live"),
+            ],
+        ))
+        for t in range(2):
+            session.add(TaskEvaluation(
+                run_id="run-1", family_id=fam, task_id=f"t{t}",
+                task_index=t, status="pending",
+            ))
+        # hk-done has a result for every task → done.
+        for t in ("t0", "t1"):
+            session.add(TaskMinerResult(
+                task_evaluation_id=f"te-{t}", run_id="run-1", family_id=fam,
+                task_id=t, miner_hotkey="hk-done", miner_response_json={},
+                miner_citations_json=[], agreement_verdict="agree",
+                agreement_score=1.0, miner_latency_seconds=0.0,
+                latency_seconds=0.0, proxy_cost_usd=0.0, judge_cost_usd=0.0,
+            ))
+        session.commit()
+
+        keep = services.deployments._candidate_runtime_ids_to_keep(
+            session, family_id=fam,
+        )
+
+    assert "dep-done" not in keep  # parked done pod stays parked
+    assert "dep-live" in keep      # still-owing pod keeps running

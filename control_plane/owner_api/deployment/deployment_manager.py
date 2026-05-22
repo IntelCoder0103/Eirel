@@ -1014,16 +1014,28 @@ class DeploymentManager:
         if family_id is not None:
             statement = statement.where(ManagedDeployment.family_id == family_id)
         deployments = list(session.execute(statement).scalars())
-        pinned_ids = self._owner.open_run_pinned_deployment_ids(session, family_id=family_id)
+        # Capacity-aware continuous pool: keep the top-K eligible-not-done
+        # snapshot members, not every snapshot member. Pinning every member
+        # (the old open_run_pinned_deployment_ids behavior) resurrected
+        # fully-evaluated ("done") pods right after the drain pass parked
+        # them in standby_cold, so their slot was never freed and
+        # pending_capacity miners were never admitted.
+        families = [family_id] if family_id is not None else list(PRODUCTION_FAMILIES)
+        pool_keep: set[str] = set()
+        done_ids: set[str] = set()
+        for fam in families:
+            keep_f, done_f, _ = self._pool_keep_and_done(session, family_id=fam)
+            pool_keep |= keep_f
+            done_ids |= done_f
         bootstrapping_ids = {
             item.id
             for item in deployments
             if item.status in {"building", "received", "deploying", "pending_capacity"}
             or item.health_status == "starting"
         }
-        return (
+        keep = (
             {item.id for item in deployments if item.is_active}
-            | pinned_ids
+            | pool_keep
             | bootstrapping_ids
             | {
                 item.id
@@ -1031,6 +1043,9 @@ class DeploymentManager:
                 if item.status in {"deployed_for_eval", "eligible", "draining"}
             }
         )
+        # Never resurrect a fully-evaluated pod: the drain pass parks it in
+        # standby_cold to free its slot for the next eligible miner.
+        return keep - done_ids
 
     def _serving_runtime_ids_to_keep(
         self,
