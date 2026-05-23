@@ -127,6 +127,20 @@ class SubmissionManager:
             .with_for_update()
         ).scalar_one_or_none()
 
+    def submissions_for_hotkey(
+        self, session: Session, *, miner_hotkey: str, limit: int = 2
+    ) -> list[ManagedMinerSubmission]:
+        """All of a hotkey's submissions, newest first (cap matches the
+        lifetime per-hotkey submission limit)."""
+        return list(
+            session.execute(
+                select(ManagedMinerSubmission)
+                .where(ManagedMinerSubmission.miner_hotkey == miner_hotkey)
+                .order_by(ManagedMinerSubmission.submission_seq.desc())
+                .limit(limit)
+            ).scalars()
+        )
+
     def _require_registered_hotkey(self, session: Session, miner_hotkey: str) -> None:
         # Presence in registered_neurons = currently registered on the subnet.
         # Deregistered hotkeys are removed from the table by the metagraph sync.
@@ -354,6 +368,13 @@ class SubmissionManager:
             "family_id": submission.family_id,
             "introduced_run_id": submission.introduced_run_id,
             "status": submission.status,
+            "build_status": submission.build_status,
+            "build_error": submission.build_error,
+            "build_checked_at": (
+                submission.build_checked_at.isoformat()
+                if submission.build_checked_at is not None
+                else None
+            ),
             "submission_block": submission.submission_block,
             "manifest": submission.manifest_json,
             "archive_sha256": submission.archive_sha256,

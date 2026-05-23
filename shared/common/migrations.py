@@ -268,6 +268,66 @@ def _migration_oracle_baseline_ttl_cache(engine: Engine) -> None:
         )
 
 
+def _migration_submission_build_verification(engine: Engine) -> None:
+    """Add build-verification columns to ``managed_miner_submissions``.
+
+    A submission's build verdict is now recorded on the submission itself
+    (``build_status`` / ``build_error`` / ``build_checked_at``) rather than
+    only in the deployment's transient ``health_details_json``, so the miner
+    sees a durable "did my agent build?" answer regardless of capacity
+    admission. Backfills existing rows from their current status: anything
+    past the build stage is treated as ``built``; ``build_failed`` rows keep
+    that verdict; everything else stays ``pending``.
+
+    Skipped on fresh databases — ``Base.metadata.create_all`` runs after
+    migrations and creates the columns from the model. Only ALTERs
+    pre-existing DBs.
+    """
+    from sqlalchemy import inspect, text
+    inspector = inspect(engine)
+    if "managed_miner_submissions" not in inspector.get_table_names():
+        return
+    existing_columns = {
+        col["name"] for col in inspector.get_columns("managed_miner_submissions")
+    }
+    with engine.begin() as conn:
+        if "build_status" not in existing_columns:
+            conn.execute(
+                text(
+                    "ALTER TABLE managed_miner_submissions "
+                    "ADD COLUMN build_status VARCHAR(32) NOT NULL DEFAULT 'pending'"
+                )
+            )
+            # Backfill: rows already past the build stage are built; failed
+            # builds keep that verdict; queued/received/building stay pending.
+            conn.execute(
+                text(
+                    "UPDATE managed_miner_submissions SET build_status = 'build_failed' "
+                    "WHERE status = 'build_failed'"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE managed_miner_submissions SET build_status = 'built' "
+                    "WHERE status NOT IN "
+                    "('queued', 'received', 'pending_capacity', 'building', 'build_failed')"
+                )
+            )
+        if "build_error" not in existing_columns:
+            conn.execute(
+                text(
+                    "ALTER TABLE managed_miner_submissions ADD COLUMN build_error TEXT"
+                )
+            )
+        if "build_checked_at" not in existing_columns:
+            conn.execute(
+                text(
+                    "ALTER TABLE managed_miner_submissions "
+                    "ADD COLUMN build_checked_at TIMESTAMP WITHOUT TIME ZONE"
+                )
+            )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version="initial_schema",
@@ -314,5 +374,14 @@ MIGRATIONS: tuple[Migration, ...] = (
             "baseline TTL cache (capacity-aware pool eval)."
         ),
         apply=_migration_oracle_baseline_ttl_cache,
+    ),
+    Migration(
+        version="submission_build_verification",
+        description=(
+            "Add managed_miner_submissions.build_status / build_error / "
+            "build_checked_at for the eager build+boot+handshake verdict, "
+            "backfilled from existing submission status."
+        ),
+        apply=_migration_submission_build_verification,
     ),
 )

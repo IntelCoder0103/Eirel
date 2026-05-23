@@ -11,12 +11,14 @@ from shared.common.models import (
     EpochTargetSnapshot,
     EvaluationRun,
     ManagedDeployment,
+    ManagedMinerSubmission,
     TaskEvaluation,
     TaskMinerResult,
 )
 from shared.common.artifacts import create_artifact_store
 from control_plane.owner_api.managed import ManagedOwnerServices
 from control_plane.owner_api.deployment.runtime_manager import ManagedDeploymentRuntimeManager
+from infra.miner_runtime.runtime_manager import RuntimeManagerError
 from tests.conftest import make_submission_archive, FIXTURES_ROOT
 from tests.owner_api._fake_backend import _FakeBackend
 
@@ -269,3 +271,174 @@ async def test_candidate_keep_excludes_fully_evaluated_pod(make_services):
 
     assert "dep-done" not in keep  # parked done pod stays parked
     assert "dep-live" in keep      # still-owing pod keeps running
+
+
+# -- eager build verification --------------------------------------------
+#
+# A submission must get a build+boot+handshake verdict without waiting to win
+# a capacity slot, and the verification runtime must be torn down immediately
+# so it never occupies an eval slot.
+
+
+async def test_verify_build_records_built_verdict(make_services):
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKBuild_" + "B" * 39
+    with services.db.sessionmaker() as session:
+        sub, _dep = _submit(services, session, hotkey=hk)
+        session.commit()
+        sub_id = sub.id
+
+    await services.verify_submission_build(submission_id=sub_id)
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        assert sub.build_status == "built"
+        assert sub.build_error is None
+        assert sub.build_checked_at is not None
+    # The verify runtime is torn down — it never holds an eval slot.
+    assert f"verify-{sub_id}" in services.runtime_manager.backend.stopped
+
+
+async def test_verify_build_records_failure_reason(make_services):
+    backend = _FakeBackend(
+        ensure_error=RuntimeManagerError("image build failed: missing requirements.txt")
+    )
+    services = make_services(backend=backend)
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKBFail_" + "F" * 39
+    with services.db.sessionmaker() as session:
+        sub, _dep = _submit(services, session, hotkey=hk)
+        session.commit()
+        sub_id = sub.id
+
+    await services.verify_submission_build(submission_id=sub_id)
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        assert sub.build_status == "build_failed"
+        assert "image build failed" in (sub.build_error or "")
+        assert sub.build_checked_at is not None
+    # Torn down even when the build fails.
+    assert f"verify-{sub_id}" in backend.stopped
+
+
+async def test_verify_build_defers_at_peak_and_retry_recovers(make_services):
+    """Floor-case path: a cluster with zero usable runtime slots can't
+    hold the K-1 verify reservation, so a fresh verify defers with a
+    clear reason (not silently leaves the miner in the dark). When
+    capacity returns, ``retry_pending_build_verifications`` — the
+    documented ops escape hatch for the floor case — produces the
+    verdict without the miner having to resubmit. The reconcile loop
+    no longer auto-retries (the K-1 reservation handles normal-sized
+    clusters), so the test invokes the sweep directly."""
+    backend = _FakeBackend(available_pods=0)  # no pod slots → no capacity
+    services = make_services(backend=backend)
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKPeak0_" + "P" * 39
+    with services.db.sessionmaker() as session:
+        sub, _dep = _submit(services, session, hotkey=hk)
+        session.commit()
+        sub_id = sub.id
+
+    await services.verify_submission_build(submission_id=sub_id)
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        # Deferred, not failed — the miner is not at fault for cluster load.
+        assert sub.build_status == "pending"
+        assert "deferred" in (sub.build_error or "")
+        assert sub.build_checked_at is None  # nothing actually built yet
+    # No verify runtime was started, so nothing to tear down.
+    assert f"verify-{sub_id}" not in backend.stopped
+
+    # Capacity returns. The retry sweep produces the verdict on the
+    # oldest pending submission without requiring resubmit.
+    backend._available_pods = 16
+    await services.retry_pending_build_verifications(family_id="general_chat")
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        assert sub.build_status == "built"
+        assert sub.build_error is None       # deferred reason cleared
+        assert sub.build_checked_at is not None
+    assert f"verify-{sub_id}" in backend.stopped  # torn down after verdict
+
+
+def _seed_node(session, *, name: str, cpu_millis: int = 1000) -> None:
+    from shared.common.models import RuntimeNodeSnapshot
+    session.add(RuntimeNodeSnapshot(
+        node_name=name,
+        pool_name="miner",
+        labels_json={},
+        ready=True,
+        schedulable=True,
+        verified=True,
+        allocatable_cpu_millis=cpu_millis,
+        allocatable_memory_bytes=64 * 1024**3,
+        allocatable_pod_count=cpu_millis // 1000,
+    ))
+
+
+async def test_derive_pool_capacity_reserves_one_slot_for_verify(make_services):
+    """K = max(0 or 1, total_eval_capacity - 1).
+
+    Boundary cases pin the contract:
+        0 slots → (0, 0)   — nothing to reserve from
+        1 slot  → (1, 0)   — floor case: keep eval running, no reservation
+        2 slots → (1, 1)   — reservation kicks in
+        N slots → (N-1, 1) — steady-state behavior on real clusters
+    """
+    from sqlalchemy import text
+    services = make_services()
+    per_sub = int(services.settings.owner_runtime_submission_cpu_millis)
+    headroom = int(services.settings.owner_runtime_capacity_cpu_headroom_millis)
+    cases = [
+        (0, (0, 0)),
+        (1, (1, 0)),
+        (2, (1, 1)),
+        (8, (7, 1)),
+    ]
+    for slot_count, expected in cases:
+        cpu = slot_count * per_sub + headroom if slot_count > 0 else 0
+        with services.db.sessionmaker() as session:
+            session.execute(text("DELETE FROM runtime_node_snapshots"))
+            session.commit()
+            if slot_count > 0:
+                _seed_node(session, name="n1", cpu_millis=cpu)
+                session.commit()
+            got = services.deployments._derive_pool_capacity(session)
+        assert got == expected, (
+            f"slots={slot_count}: expected K,reserved={expected}, got {got}"
+        )
+
+
+async def test_submissions_for_hotkey_scopes_to_caller(make_services):
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk_a = "5HKMineA_" + "A" * 39
+    hk_b = "5HKMineB_" + "B" * 39
+    with services.db.sessionmaker() as session:
+        _submit(services, session, hotkey=hk_a, version="1.0.0", block=100)
+        _submit(services, session, hotkey=hk_a, version="1.1.0", block=101)
+        _submit(services, session, hotkey=hk_b, version="1.0.0", block=102)
+        session.commit()
+
+    with services.db.sessionmaker() as session:
+        mine = services.submissions_for_hotkey(session, miner_hotkey=hk_a)
+
+    assert {s.miner_hotkey for s in mine} == {hk_a}  # never another hotkey's
+    assert len(mine) == 2
+    assert mine[0].submission_seq > mine[1].submission_seq  # newest first

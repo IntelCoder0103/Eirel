@@ -287,14 +287,25 @@ class DeploymentManager:
         )
         return remaining_cpu, remaining_memory, remaining_pods
 
-    def _derive_pool_capacity(self, session: Session) -> int:
-        """K = how many eval pods fit on healthy nodes right now.
+    def _derive_pool_capacity(self, session: Session) -> tuple[int, int]:
+        """(K_eval, verify_reserved) — how many eval pods fit on healthy
+        nodes right now, with 1 slot held back for build verification.
 
         Sum over verified+schedulable nodes of
         ``floor((allocatable_cpu - cpu_headroom) / per_submission_cpu)``,
         minus slots already held by ``active`` serving (product) pods —
         those aren't part of the eval pool. Recomputed every reconcile
         from live node snapshots so adding nodes grows K automatically.
+
+        Verify reservation: one slot is held back so a freshly accepted
+        submission always finds a node and the miner gets a deployable
+        verdict regardless of cluster load. Soft reservation — the
+        eval pool is just sized down; if a verify pod opens its slot
+        mid-cycle the next reconcile may refill it, which is fine
+        because verifies are brief. Floored at min(eval_capacity, 1):
+        tiny clusters keep an eval pool of 1 instead of going to 0 and
+        share that slot with verify on a best-effort basis (the
+        eval-build path also writes the verdict as a backstop).
         """
         per_sub_cpu = max(
             1, int(self._owner.settings.owner_runtime_submission_cpu_millis)
@@ -319,7 +330,10 @@ class DeploymentManager:
             ).scalar()
             or 0
         )
-        return max(0, total_slots - active_serving)
+        eval_capacity = max(0, total_slots - active_serving)
+        if eval_capacity > 1:
+            return eval_capacity - 1, 1
+        return eval_capacity, 0
 
     def _pool_keep_and_done(
         self, session: Session, *, family_id: str
@@ -332,7 +346,7 @@ class DeploymentManager:
         deployments are drained → standby by the caller's existing
         drain pass, which is exactly the slot-recycle mechanism.
         """
-        k = self._derive_pool_capacity(session)
+        k, verify_reserved = self._derive_pool_capacity(session)
         pool = self._owner.pool_keep_deployment_ids(
             session, family_id=family_id, capacity_k=k
         )
@@ -371,6 +385,7 @@ class DeploymentManager:
             keep = {d_id for (d_id,) in boot} | active_ids
             stats = {
                 "k": k,
+                "verify_reserved": verify_reserved,
                 "eligible_total": 0,
                 "snapshot_total": 0,
                 "done": 0,
@@ -380,6 +395,7 @@ class DeploymentManager:
         keep = set(pool["keep"]) | active_ids
         stats = {
             "k": k,
+            "verify_reserved": verify_reserved,
             "eligible_total": pool["eligible_total"],
             "snapshot_total": pool["snapshot_total"],
             "done": len(pool["done"]),
@@ -556,6 +572,9 @@ class DeploymentManager:
                     )
                 if submission is not None:
                     submission.status = "build_failed"
+                    submission.build_status = "build_failed"
+                    submission.build_error = str(exc)
+                    submission.build_checked_at = utcnow()
                     submission.updated_at = utcnow()
                 session.commit()
             raise
@@ -579,6 +598,10 @@ class DeploymentManager:
             deployment.updated_at = utcnow()
             if submission is not None:
                 submission.status = "deployed_for_eval"
+                if submission.build_status != "built":
+                    submission.build_status = "built"
+                    submission.build_error = None
+                    submission.build_checked_at = utcnow()
                 submission.updated_at = utcnow()
             self._owner.record_health_event(
                 session,
@@ -603,6 +626,132 @@ class DeploymentManager:
                     "schedule_queued: failed to start runtime for deployment %s",
                     deployment_id,
                 )
+
+    async def verify_submission_build(self, *, submission_id: str) -> None:
+        """Eagerly build + boot + handshake a freshly accepted submission so the
+        miner learns whether their agent is deployable, independent of whether
+        it ever wins a capacity slot.
+
+        This is a throwaway verification runtime keyed by ``verify-<id>``: it is
+        torn down the moment the verdict is recorded, so it never occupies an
+        eval slot in the capacity-aware pool. The verdict lands on the
+        submission (``build_status`` / ``build_error`` / ``build_checked_at``).
+        Safe to call as a background task — it never raises to its caller.
+        """
+        verify_runtime_id = f"verify-{submission_id}"
+        try:
+            await self.refresh_runtime_node_inventory()
+            with self.db.sessionmaker() as session:
+                submission = session.get(ManagedMinerSubmission, submission_id)
+                if submission is None or submission.status == "retired":
+                    return
+                if submission.build_status not in (None, "pending"):
+                    return  # already verified or another pass is in flight
+                artifact = session.get(SubmissionArtifact, submission.artifact_id)
+                if artifact is None:
+                    return
+                manifest = SubmissionManifest.model_validate(submission.manifest_json)
+                archive_bytes = artifact.archive_bytes
+                archive_sha256 = submission.archive_sha256
+                cpu_millis, memory_bytes = self._owner.normalize_manifest_resources(manifest)
+                node, placement_error = self._select_runtime_node(
+                    session,
+                    requested_cpu_millis=cpu_millis,
+                    requested_memory_bytes=memory_bytes,
+                    placement_kind="candidate",
+                )
+                if node is None:
+                    # Peak: every runtime node is full. Leave the verdict
+                    # pending (the reconcile loop retries when slots free),
+                    # but record the deferral reason so the miner sees
+                    # "waiting for capacity" instead of bare "pending".
+                    submission.build_error = (
+                        f"deferred: no runtime capacity available "
+                        f"({placement_error or 'unknown'})"
+                    )
+                    submission.updated_at = utcnow()
+                    session.commit()
+                    logger.info(
+                        "build verify deferred: submission=%s reason=%s",
+                        submission_id, placement_error,
+                    )
+                    return
+                node_name = node.node_name
+                submission.build_status = "verifying"
+                submission.updated_at = utcnow()
+                session.commit()
+
+            error: str | None = None
+            try:
+                await self._owner.runtime_manager.ensure_runtime(
+                    deployment_id=verify_runtime_id,
+                    submission_id=verify_runtime_id,
+                    archive_sha256=archive_sha256,
+                    archive_bytes=archive_bytes,
+                    manifest=manifest,
+                    owner_api_url=self.settings.owner_api_internal_url,
+                    internal_service_token=self.settings.internal_service_token,
+                    provider_proxy_url=self.settings.provider_proxy_url,
+                    provider_proxy_token=self.settings.provider_proxy_token,
+                    assigned_node_name=node_name,
+                    requested_cpu_millis=cpu_millis,
+                    requested_memory_bytes=memory_bytes,
+                    run_budget_usd=self.settings.run_budget_usd,
+                )
+            except Exception as exc:
+                error = str(exc)
+            finally:
+                try:
+                    await self._owner.runtime_manager.stop_runtime(
+                        verify_runtime_id, reason="build_verification_complete",
+                    )
+                except Exception:
+                    logger.exception(
+                        "build verify teardown failed: runtime=%s", verify_runtime_id,
+                    )
+
+            with self.db.sessionmaker() as session:
+                submission = session.get(ManagedMinerSubmission, submission_id)
+                if submission is None or submission.status == "retired":
+                    return
+                submission.build_status = "build_failed" if error else "built"
+                submission.build_error = error
+                submission.build_checked_at = utcnow()
+                submission.updated_at = utcnow()
+                session.commit()
+            logger.info(
+                "build verify complete: submission=%s verdict=%s",
+                submission_id, "build_failed" if error else "built",
+            )
+        except Exception:
+            logger.exception("build verify crashed: submission=%s", submission_id)
+
+    async def retry_pending_build_verifications(
+        self, *, family_id: str, max_attempts: int = 2,
+    ) -> None:
+        """Retry build verification for submissions still at ``pending``.
+
+        Belt-and-suspenders for the floor case: when the cluster has only
+        1 runtime slot total, the verify reservation can't hold and a
+        verify may have deferred. Not auto-called by the reconcile loop
+        anymore — the K-1 reservation covers normal-sized clusters, and
+        the eval-build path also syncs build_status as a backstop. Kept
+        for ops use (manual sweep) and tiny dev clusters. Oldest-first,
+        bounded so it can't monopolize a freed slot during recovery.
+        """
+        with self.db.sessionmaker() as session:
+            pending_ids = list(
+                session.execute(
+                    select(ManagedMinerSubmission.id)
+                    .where(ManagedMinerSubmission.family_id == family_id)
+                    .where(ManagedMinerSubmission.build_status == "pending")
+                    .where(ManagedMinerSubmission.status != "retired")
+                    .order_by(ManagedMinerSubmission.created_at.asc())
+                    .limit(max_attempts)
+                ).scalars()
+            )
+        for submission_id in pending_ids:
+            await self.verify_submission_build(submission_id=submission_id)
 
     async def ensure_serving_runtime(
         self,
@@ -937,11 +1086,11 @@ class DeploymentManager:
                 session, family_id=family_id
             )
             logger.info(
-                "pool reconcile family=%s k=%d snapshot=%d eligible=%d "
-                "done=%d keep=%d",
-                family_id, pool_stats["k"], pool_stats["snapshot_total"],
-                pool_stats["eligible_total"], pool_stats["done"],
-                len(keep_ids),
+                "pool reconcile family=%s k=%d verify_reserved=%d "
+                "snapshot=%d eligible=%d done=%d keep=%d",
+                family_id, pool_stats["k"], pool_stats["verify_reserved"],
+                pool_stats["snapshot_total"], pool_stats["eligible_total"],
+                pool_stats["done"], len(keep_ids),
             )
             to_start = [item.id for item in deployments if item.id in keep_ids]
         for deployment_id in to_start:

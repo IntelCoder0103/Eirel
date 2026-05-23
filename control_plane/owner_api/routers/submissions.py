@@ -4,7 +4,7 @@ import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy import func, select
 
 from shared.common.http_control import SlidingWindowRateLimiter
@@ -30,6 +30,7 @@ router = APIRouter(tags=["submissions"])
 @router.post("/v1/submissions")
 async def create_submission(
     request: Request,
+    background_tasks: BackgroundTasks,
     archive: UploadFile = File(...),
     extrinsic_hash: str | None = None,
     block_hash: str | None = None,
@@ -103,10 +104,18 @@ async def create_submission(
         ).scalar_one_or_none()
         if retired_dep is not None:
             await services.reconcile_family_deployments(family_id=retired_dep.family_id)
+        submission_id = submission.id
         with services.db.sessionmaker() as refresh_session:
-            submission = refresh_session.get(ManagedMinerSubmission, submission.id)
+            submission = refresh_session.get(ManagedMinerSubmission, submission_id)
             deployment = services.get_deployment_for_submission(refresh_session, submission.id) if submission else None
-        return services.submission_payload(submission, deployment)
+            payload = services.submission_payload(submission, deployment)
+        # Eagerly build+boot+handshake the agent so the miner gets a deployable
+        # verdict without waiting to win a capacity slot. Runs after the
+        # response so the POST returns immediately with build_status="pending".
+        background_tasks.add_task(
+            services.verify_submission_build, submission_id=submission_id,
+        )
+        return payload
 
 
 @router.get("/v1/submissions/current")
@@ -129,6 +138,34 @@ async def current_submission(
                 submission_id=submission.id,
             ),
         )
+
+
+@router.get("/v1/submissions/mine")
+async def my_submissions(
+    request: Request,
+    hotkey: str = Depends(signature_dependency),
+) -> list[dict[str, Any]]:
+    """Every submission made by the authenticated hotkey (up to the lifetime
+    cap of 2), newest first, each with its build verdict. Own-hotkey only —
+    the signature dependency scopes the result to the caller."""
+    services: ManagedOwnerServices = request.app.state.services
+    with services.db.sessionmaker() as session:
+        submissions = services.submissions_for_hotkey(session, miner_hotkey=hotkey)
+        payload: list[dict[str, Any]] = []
+        for submission in submissions:
+            deployment = services.get_deployment_for_submission(session, submission.id)
+            payload.append(
+                services.submission_payload(
+                    submission,
+                    deployment,
+                    latest_scorecard_summary=services.latest_scorecard_summary(
+                        session,
+                        deployment_id=deployment.id if deployment is not None else None,
+                        submission_id=submission.id,
+                    ),
+                )
+            )
+        return payload
 
 
 @router.get("/v1/submissions/pool")

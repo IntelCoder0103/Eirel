@@ -429,7 +429,7 @@ class Settings:
             "EIREL_OWNER_RUNTIME_PROBE_PERIOD_SECONDS", "5"))
     )
     owner_runtime_submission_cpu_millis: int = field(
-        default_factory=lambda: int(os.getenv("EIREL_OWNER_RUNTIME_SUBMISSION_CPU_MILLIS", "2000"))
+        default_factory=lambda: int(os.getenv("EIREL_OWNER_RUNTIME_SUBMISSION_CPU_MILLIS", "1000"))
     )
     owner_runtime_submission_memory_mb: int = field(
         default_factory=lambda: int(os.getenv("EIREL_OWNER_RUNTIME_SUBMISSION_MEMORY_MB", "2048"))

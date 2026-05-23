@@ -82,6 +82,16 @@ class ManagedMinerSubmission(Base):
     submission_block: Mapped[int] = mapped_column(BigInteger, nullable=False)
     introduced_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     extrinsic_hash: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    # Build-verification verdict, set independently of capacity admission so a
+    # miner learns whether their agent is deployable even if it never wins an
+    # eval slot. pending → verifying → built | build_failed.
+    build_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending", server_default=text("'pending'"),
+    )
+    build_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    build_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=False), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=utcnow, nullable=False
     )

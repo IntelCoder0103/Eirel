@@ -54,6 +54,38 @@ def test_baseline_cached_at_present_on_fresh_db():
     assert "baseline_cached_at" in cols
 
 
+def test_submission_build_columns_present_on_fresh_db():
+    e = create_engine(f"sqlite:///{tempfile.mktemp(suffix='.db')}")
+    run_migrations(e)
+    Base.metadata.create_all(e)
+    cols = {c["name"] for c in inspect(e).get_columns("managed_miner_submissions")}
+    assert {"build_status", "build_error", "build_checked_at"} <= cols
+
+
+def test_submission_build_migration_backfills_from_status():
+    path = tempfile.mktemp(suffix=".db")
+    e = create_engine(f"sqlite:///{path}")
+    # Pre-existing DB: submissions table without the build-verdict columns.
+    with e.begin() as c:
+        c.execute(text(
+            "CREATE TABLE managed_miner_submissions (id TEXT PRIMARY KEY, status TEXT)"
+        ))
+        c.execute(text("INSERT INTO managed_miner_submissions VALUES ('s1', 'deployed_for_eval')"))
+        c.execute(text("INSERT INTO managed_miner_submissions VALUES ('s2', 'build_failed')"))
+        c.execute(text("INSERT INTO managed_miner_submissions VALUES ('s3', 'received')"))
+    applied = run_migrations(e)
+    assert "submission_build_verification" in applied
+    with e.begin() as c:
+        rows = dict(
+            c.execute(text("SELECT id, build_status FROM managed_miner_submissions")).fetchall()
+        )
+    assert rows["s1"] == "built"          # past the build stage → built
+    assert rows["s2"] == "build_failed"   # failed build keeps its verdict
+    assert rows["s3"] == "pending"        # still pre-build → pending
+    # Re-running applies nothing new (idempotent).
+    assert "submission_build_verification" not in run_migrations(e)
+
+
 def test_migration_alters_preexisting_db_and_is_idempotent():
     path = tempfile.mktemp(suffix=".db")
     e = create_engine(f"sqlite:///{path}")
