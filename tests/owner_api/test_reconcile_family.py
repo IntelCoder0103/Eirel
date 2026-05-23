@@ -442,3 +442,162 @@ async def test_submissions_for_hotkey_scopes_to_caller(make_services):
     assert {s.miner_hotkey for s in mine} == {hk_a}  # never another hotkey's
     assert len(mine) == 2
     assert mine[0].submission_seq > mine[1].submission_seq  # newest first
+
+
+def test_sanitize_build_error_maps_known_k8s_failure_to_friendly_hint():
+    from control_plane.owner_api.operations.submission_manager import (
+        _sanitize_build_error,
+    )
+
+    raw = (
+        "miner-d6e35d46-c94a-4759-9691-68341e9458d2 entered CrashLoopBackOff: "
+        "back-off 5m0s restarting failed container=miner-d6e35d46-c94a-4759"
+        "-9691-68341e9458d2 pod=miner-d6e35d46-c94a-4759-9691-68341e9458d2"
+        "-56f598c6d6-fqb5g_eirel-miners(927b0c0e-277a-40cb-890f-2bc5a2efa561)"
+    )
+    sanitized = _sanitize_build_error(raw)
+    # No identifier from the raw text leaks through.
+    assert sanitized is not None
+    for needle in ("miner-d6e35d46", "eirel-miners", "fqb5g", "927b0c0e", "container="):
+        assert needle not in sanitized
+    # The friendly hint actually helps the miner debug.
+    assert "entrypoint" in sanitized.lower() or "exit" in sanitized.lower()
+
+
+def test_sanitize_build_error_preserves_our_own_deferred_message():
+    from control_plane.owner_api.operations.submission_manager import (
+        _sanitize_build_error,
+    )
+
+    msg = "deferred: no runtime capacity available — will retry"
+    assert _sanitize_build_error(msg) == msg
+
+
+def test_sanitize_build_error_unknown_pattern_returns_generic():
+    from control_plane.owner_api.operations.submission_manager import (
+        _sanitize_build_error,
+    )
+
+    raw = "some new failure mode mentioning pod=miner-abc123_eirel-system node=eirel-7"
+    sanitized = _sanitize_build_error(raw)
+    assert sanitized is not None
+    # Falls back to a generic message rather than leaking the raw text.
+    for needle in ("pod=", "miner-abc123", "eirel-system", "eirel-7"):
+        assert needle not in sanitized
+
+
+def test_miner_submission_payload_strips_operator_internals(make_services):
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKLeak_" + "L" * 40
+    with services.db.sessionmaker() as session:
+        sub, dep = _submit(services, session, hotkey=hk)
+        # Plant the kind of internals that operator views legitimately
+        # carry but a miner must not see.
+        dep.endpoint = "http://12.34.56.78:8000/runtime/abc"
+        dep.assigned_node_name = "eirel-2"
+        dep.image_ref = "managed://general_chat/536c0bf0deadbeef"
+        dep.deployment_revision = "536c0bf0deadbeef"
+        dep.judge_model = "secret-judge"
+        dep.benchmark_version = "general_chat_v1"
+        dep.rubric_version = "general_chat_rubric_v1"
+        dep.health_details_json = {
+            "build": "failed",
+            "assigned_node_name": "eirel-2",
+            "reason": (
+                "pod=miner-d6e35d46_eirel-miners(927b0c0e-...) "
+                "CrashLoopBackOff on node eirel-2"
+            ),
+        }
+        sub.build_error = (
+            "miner-d6e35d46 entered CrashLoopBackOff pod=miner-x_eirel-miners"
+        )
+        sub.build_status = "build_failed"
+        session.commit()
+        sub_id, dep_id = sub.id, dep.id
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        dep = session.get(ManagedDeployment, dep_id)
+        miner_view = services.submission_payload(sub, dep, for_miner=True)
+
+    miner_dep = miner_view["deployment"]
+    # Operator-only fields are dropped from the miner deployment view.
+    for forbidden in (
+        "endpoint", "assigned_node_name", "image_ref", "deployment_revision",
+        "judge_model", "benchmark_version", "rubric_version", "health_details",
+        "requested_cpu_millis", "assigned_cpu_millis", "assigned_memory_bytes",
+        "placement_error",
+    ):
+        assert forbidden not in miner_dep, f"miner view leaks {forbidden!r}"
+
+    # Useful fields the miner DOES need stay intact.
+    for kept in ("id", "submission_id", "family_id", "status", "health_status",
+                 "placement_status", "is_active", "is_eligible", "active_set_rank"):
+        assert kept in miner_dep
+
+    # build_error is sanitized — raw k8s identifiers never reach the miner.
+    sanitized_err = miner_view["build_error"]
+    assert sanitized_err is not None
+    for needle in ("miner-d6e35d46", "eirel-miners", "pod=miner-x"):
+        assert needle not in sanitized_err
+
+
+def test_miner_submission_payload_full_view_unchanged_for_operators(make_services):
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKOp_" + "O" * 42
+    with services.db.sessionmaker() as session:
+        sub, dep = _submit(services, session, hotkey=hk)
+        dep.endpoint = "http://internal:30020/runtime/xyz"
+        dep.assigned_node_name = "eirel-2"
+        session.commit()
+        sub_id, dep_id = sub.id, dep.id
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        dep = session.get(ManagedDeployment, dep_id)
+        op_view = services.submission_payload(sub, dep)  # default = operator
+
+    # The operator view keeps everything — pool / dashboards rely on it.
+    op_dep = op_view["deployment"]
+    assert op_dep["endpoint"] == "http://internal:30020/runtime/xyz"
+    assert op_dep["assigned_node_name"] == "eirel-2"
+
+
+def test_progress_payload_omits_per_task_ids_and_operator_fields(make_services):
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKProg_" + "P" * 40
+    with services.db.sessionmaker() as session:
+        sub, dep = _submit(services, session, hotkey=hk)
+        dep.endpoint = "http://internal:30020/runtime/abc"
+        dep.assigned_node_name = "eirel-2"
+        dep.judge_model = "secret-judge"
+        session.commit()
+        sub_id = sub.id
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        progress = services.submission_progress_payload(session, submission=sub)
+
+    # Per-task IDs would leak the hidden task taxonomy — must not appear.
+    assert "tasks" not in progress
+    assert "task_events" not in progress
+    # Operator-internal failure split is collapsed into capability_counts.
+    assert "failure_classification_counts" not in progress
+    # Aggregate capability counts ARE allowed (no per-task identifier).
+    assert "capability_counts" in progress
+    # Deployment view in progress is the sanitized one.
+    miner_dep = progress["deployment"]
+    for forbidden in ("endpoint", "assigned_node_name", "judge_model"):
+        assert forbidden not in miner_dep

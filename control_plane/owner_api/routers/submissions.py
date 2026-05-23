@@ -108,7 +108,7 @@ async def create_submission(
         with services.db.sessionmaker() as refresh_session:
             submission = refresh_session.get(ManagedMinerSubmission, submission_id)
             deployment = services.get_deployment_for_submission(refresh_session, submission.id) if submission else None
-            payload = services.submission_payload(submission, deployment)
+            payload = services.submission_payload(submission, deployment, for_miner=True)
         # Eagerly build+boot+handshake the agent so the miner gets a deployable
         # verdict without waiting to win a capacity slot. Runs after the
         # response so the POST returns immediately with build_status="pending".
@@ -137,6 +137,7 @@ async def current_submission(
                 deployment_id=deployment.id if deployment is not None else None,
                 submission_id=submission.id,
             ),
+            for_miner=True,
         )
 
 
@@ -163,6 +164,7 @@ async def my_submissions(
                         deployment_id=deployment.id if deployment is not None else None,
                         submission_id=submission.id,
                     ),
+                    for_miner=True,
                 )
             )
         return payload
@@ -229,6 +231,7 @@ async def get_submission(
                 deployment_id=deployment.id if deployment is not None else None,
                 submission_id=submission.id,
             ),
+            for_miner=True,
         )
 
 

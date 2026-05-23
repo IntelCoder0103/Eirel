@@ -40,6 +40,40 @@ if TYPE_CHECKING:
     from control_plane.owner_api.managed import ManagedOwnerServices
 
 
+# Friendly hints we surface to miners when build_error matches a known
+# failure mode. Ordered: longest / most-specific first. The raw controller
+# text stays in the DB for operator diagnostics; this map runs only at
+# presentation for miner-facing routes.
+_BUILD_ERROR_HINTS: tuple[tuple[str, str], ...] = (
+    ("CrashLoopBackOff", "Container kept exiting after start. Check your entrypoint, that the agent stays running, and that it binds the expected port."),
+    ("ImagePullBackOff", "Image could not be pulled. Verify your Dockerfile builds locally and your archive contents are valid."),
+    ("ErrImagePull", "Image pull failed."),
+    ("OOMKilled", "Container exceeded its memory budget."),
+    ("handshake", "Agent failed the runtime handshake — the readiness probe never succeeded within the boot window."),
+    ("readiness", "Agent never became ready within the boot window."),
+    ("timed out", "Runtime boot or handshake timed out."),
+    ("manifest", "Manifest validation failed — check manifest.json."),
+)
+
+# build_error values we generate ourselves (safe to surface verbatim).
+_SAFE_BUILD_ERROR_PREFIXES: tuple[str, ...] = (
+    "deferred:",
+)
+
+
+def _sanitize_build_error(raw: str | None) -> str | None:
+    if not raw:
+        return raw
+    text = raw.strip()
+    if any(text.startswith(prefix) for prefix in _SAFE_BUILD_ERROR_PREFIXES):
+        return text
+    lowered = text.lower()
+    for token, hint in _BUILD_ERROR_HINTS:
+        if token.lower() in lowered:
+            return hint
+    return "Build failed before the agent could be evaluated. Verify your Dockerfile and entrypoint locally and resubmit."
+
+
 class SubmissionManager:
     """Handles submission lifecycle, deployment payloads, and candidate registry."""
 
@@ -360,7 +394,16 @@ class SubmissionManager:
         deployment: ManagedDeployment | None,
         *,
         latest_scorecard_summary: dict[str, Any] | None = None,
+        for_miner: bool = False,
     ) -> dict[str, Any]:
+        deployment_view = (
+            self._miner_deployment_payload(deployment) if for_miner
+            else (self.deployment_payload(deployment) if deployment else None)
+        )
+        build_error = (
+            _sanitize_build_error(submission.build_error) if for_miner
+            else submission.build_error
+        )
         return {
             "id": submission.id,
             "miner_hotkey": submission.miner_hotkey,
@@ -369,7 +412,7 @@ class SubmissionManager:
             "introduced_run_id": submission.introduced_run_id,
             "status": submission.status,
             "build_status": submission.build_status,
-            "build_error": submission.build_error,
+            "build_error": build_error,
             "build_checked_at": (
                 submission.build_checked_at.isoformat()
                 if submission.build_checked_at is not None
@@ -380,8 +423,29 @@ class SubmissionManager:
             "archive_sha256": submission.archive_sha256,
             "created_at": submission.created_at.isoformat(),
             "updated_at": submission.updated_at.isoformat(),
-            "deployment": self.deployment_payload(deployment) if deployment else None,
+            "deployment": deployment_view,
             "latest_scorecard_summary": latest_scorecard_summary,
+        }
+
+    def _miner_deployment_payload(
+        self, deployment: ManagedDeployment | None
+    ) -> dict[str, Any] | None:
+        if deployment is None:
+            return None
+        return {
+            "id": deployment.id,
+            "submission_id": deployment.submission_id,
+            "family_id": deployment.family_id,
+            "status": deployment.status,
+            "health_status": deployment.health_status,
+            "placement_status": deployment.placement_status,
+            "latency_ms_p50": deployment.latency_ms_p50,
+            "is_active": deployment.is_active,
+            "is_eligible": deployment.status in {"eligible", "active", "standby_cold", "draining"},
+            "is_draining": deployment.status == "draining",
+            "active_set_rank": deployment.active_set_rank,
+            "created_at": deployment.created_at.isoformat(),
+            "updated_at": deployment.updated_at.isoformat(),
         }
 
     def deployment_payload(self, deployment: ManagedDeployment | None) -> dict[str, Any] | None:
@@ -548,7 +612,6 @@ class SubmissionManager:
             }
             for run in task_runs
         ]
-        failure_counts = self._classify_submission_failures(task_runs=task_runs)
         planned = len(tasks) if tasks else 0
         completed = sum(1 for item in tasks if item["status"] == "completed")
         failed = sum(1 for item in tasks if item["status"] == "failed")
@@ -557,11 +620,7 @@ class SubmissionManager:
             "submission_id": submission.id,
             "submission_status": submission.status,
             "family_id": submission.family_id,
-            "deployment": self.deployment_payload(deployment),
-            "task_events": tasks,
-            "tasks": tasks,
-            "validator_reports": [],
-            "failure_classification_counts": failure_counts,
+            "deployment": self._miner_deployment_payload(deployment),
             "capability_counts": {
                 submission.family_id: {
                     "planned": planned,
