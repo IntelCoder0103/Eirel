@@ -334,6 +334,95 @@ async def test_verify_build_records_failure_reason(make_services):
     assert f"verify-{sub_id}" in backend.stopped
 
 
+def test_new_submissions_shows_received_and_build_failed_for_target_run(make_services):
+    """The 'New Submissions' tab shows only submissions tied to the next
+    intake run with status in {received, build_failed}. Mid-eval states
+    (pending_capacity / building / deployed_for_eval) are intentionally
+    excluded — miners track those via `eirel status`. Retired is excluded
+    as terminal. Submissions tied to OLDER runs are excluded so the tab
+    stays current."""
+    from control_plane.owner_api.dashboard.queries import fetch_queued_submissions
+
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        # submission_target_run() picks the next scheduled run (sequence 2
+        # in _make_run's fixture) when sequence 1 is open. The submit
+        # helper writes introduced_run_id from that.
+        session.commit()
+
+    hk_recv = "5HKNewR_" + "R" * 40
+    hk_fail = "5HKNewF_" + "F" * 40
+    hk_pend = "5HKNewP_" + "P" * 40
+    hk_bld = "5HKNewB_" + "B" * 40
+    hk_dep = "5HKNewD_" + "D" * 40
+    hk_rtrd = "5HKNewT_" + "T" * 40
+
+    with services.db.sessionmaker() as session:
+        sub_recv, _ = _submit(services, session, hotkey=hk_recv, block=100)
+        sub_fail, _ = _submit(services, session, hotkey=hk_fail, block=101)
+        sub_pend, _ = _submit(services, session, hotkey=hk_pend, block=102)
+        sub_bld, _ = _submit(services, session, hotkey=hk_bld, block=103)
+        sub_dep, _ = _submit(services, session, hotkey=hk_dep, block=104)
+        sub_rtrd, _ = _submit(services, session, hotkey=hk_rtrd, block=105)
+        # sub_recv left as 'received' (create_submission default).
+        sub_fail.status = "build_failed"
+        sub_fail.build_status = "build_failed"
+        sub_pend.status = "pending_capacity"
+        sub_bld.status = "building"
+        sub_dep.status = "deployed_for_eval"
+        sub_rtrd.status = "retired"
+        session.commit()
+        ids = {
+            "recv": sub_recv.id, "fail": sub_fail.id, "pend": sub_pend.id,
+            "bld": sub_bld.id, "dep": sub_dep.id, "rtrd": sub_rtrd.id,
+        }
+
+    with services.db.sessionmaker() as session:
+        result = fetch_queued_submissions(session, services=services)
+
+    new_ids = {item.submission_id for item in result.submissions}
+    # Included: received + build_failed for the target intake run.
+    assert ids["recv"] in new_ids
+    assert ids["fail"] in new_ids
+    # Excluded: mid-eval states (miners track via `eirel status`).
+    assert ids["pend"] not in new_ids
+    assert ids["bld"] not in new_ids
+    assert ids["dep"] not in new_ids
+    # Excluded: terminal retired.
+    assert ids["rtrd"] not in new_ids
+
+
+def test_new_submissions_excludes_older_runs(make_services):
+    """A submission tied to a CLOSED run (older introduced_run_id) must
+    not appear in the New Submissions tab — that tab is scoped to the
+    next intake run only. Stale closed-run rows from a missed eval drop
+    off naturally."""
+    from control_plane.owner_api.dashboard.queries import fetch_queued_submissions
+
+    services = make_services()
+    # Open run = run-1 (sequence 1), with run-2 (sequence 2) scheduled.
+    # submission_target_run() returns run-2 because run-1 is open.
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk_old = "5HKOldRun_" + "X" * 38
+    with services.db.sessionmaker() as session:
+        sub_old, _ = _submit(services, session, hotkey=hk_old, block=200)
+        # Stamp it as belonging to an older closed run.
+        sub_old.introduced_run_id = "run-1"
+        sub_old.status = "received"
+        session.commit()
+        sub_old_id = sub_old.id
+
+    with services.db.sessionmaker() as session:
+        result = fetch_queued_submissions(session, services=services)
+
+    new_ids = {item.submission_id for item in result.submissions}
+    assert sub_old_id not in new_ids
+
+
 async def test_verify_build_success_leaves_submission_status_for_eval_pipeline(make_services):
     """Verify success is informational — it must NOT short-circuit the
     eval-pipeline state machine by flipping submission.status to

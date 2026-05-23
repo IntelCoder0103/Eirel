@@ -91,6 +91,11 @@ class OverviewResponse(BaseModel):
     completed_submissions: int = 0
     retired_submissions: int = 0
     build_failed_submissions: int = 0
+    # Count of submissions tied to the next intake run with status in
+    # ('received', 'build_failed') — the population shown on the "New
+    # Submissions" tab. Separate from queued_submissions, which still
+    # counts all pre-eval pre-completion rows for the StatPill display.
+    new_submissions: int = 0
 
 
 class FamilySummary(BaseModel):

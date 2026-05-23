@@ -355,6 +355,16 @@ def fetch_overview(session: Session, *, services: Any) -> OverviewResponse:
     build_failed = int(sub_counts.get("build_failed", 0))
     completed = retired + build_failed
 
+    # "New Submissions" tab badge count: submissions tied to the next
+    # intake run that haven't entered eval. Scoped to the target run so
+    # the badge tracks the upcoming cycle, not the all-time backlog.
+    target_run = services.submission_target_run(session)
+    new_submissions = int(session.scalar(
+        select(func.count(ManagedMinerSubmission.id))
+        .where(ManagedMinerSubmission.introduced_run_id == target_run.id)
+        .where(ManagedMinerSubmission.status.in_(("received", "build_failed")))
+    ) or 0)
+
     started_iso = current.started_at.isoformat() if current and current.started_at else None
     ends_iso = current.ends_at.isoformat() if current and current.ends_at else None
 
@@ -374,6 +384,7 @@ def fetch_overview(session: Session, *, services: Any) -> OverviewResponse:
         completed_submissions=completed,
         retired_submissions=retired,
         build_failed_submissions=build_failed,
+        new_submissions=new_submissions,
     )
 
 
@@ -666,41 +677,45 @@ def fetch_leaderboard(
 # ---------------------------------------------------------------------------
 
 
+_NEW_SUBMISSION_STATUSES = ("received", "build_failed")
+
+
 def fetch_queued_submissions(
     session: Session,
     *,
     services: Any,
     limit: int = 200,
 ) -> QueuedSubmissionsResponse:
-    """List submissions that have not yet produced a leaderboard score.
+    """List submissions tied to the next intake run that aren't yet in eval.
 
-    Includes pre-evaluation states (``queued``, ``building``,
-    ``evaluating``) plus ``build_failed`` so miners can see why their
-    submission stalled. Excludes ``retired`` and any submission whose
-    deployment has already produced a DeploymentScoreRecord — those are
-    on the leaderboard already.
+    Backs the "New Submissions" tab on the leaderboard. Filters to:
+    - ``introduced_run_id == submission_target_run().id`` (the same run a
+      fresh submission would be assigned to right now — submissions for
+      older runs are excluded so the tab stays current).
+    - ``status IN ('received', 'build_failed')``: ready to enter the next
+      eval cycle, or rejected by eager-verify (miner needs to resubmit).
+
+    Mid-eval states (``pending_capacity``, ``building``,
+    ``deployed_for_eval``) and terminal ``retired`` are intentionally
+    excluded. Miners track in-flight evaluation via `eirel status` (CLI);
+    scored submissions land on the leaderboard. If a miner's hotkey
+    appears neither on the leaderboard nor here, their submission is in
+    mid-eval — check the CLI.
     """
-    del services
-    scored_ids = {
-        sid for sid, in session.execute(
-            select(DeploymentScoreRecord.submission_id).distinct()
-        ).all()
-    }
-
+    target_run = services.submission_target_run(session)
     rows = session.execute(
         select(ManagedMinerSubmission)
-        .where(ManagedMinerSubmission.status != "retired")
+        .where(ManagedMinerSubmission.introduced_run_id == target_run.id)
+        .where(ManagedMinerSubmission.status.in_(_NEW_SUBMISSION_STATUSES))
         .order_by(
             ManagedMinerSubmission.submission_block.desc(),
             ManagedMinerSubmission.created_at.desc(),
         )
-        .limit(limit * 4)  # over-fetch then drop scored ones; simpler than a NOT IN.
+        .limit(limit)
     ).scalars().all()
 
     out: list[QueuedSubmission] = []
     for sub in rows:
-        if sub.id in scored_ids:
-            continue
         manifest = sub.manifest_json or {}
         agent = manifest.get("agent") or {}
         out.append(
@@ -717,8 +732,6 @@ def fetch_queued_submissions(
                 submission_block=int(sub.submission_block) if sub.submission_block else None,
             )
         )
-        if len(out) >= limit:
-            break
     return QueuedSubmissionsResponse(total=len(out), submissions=out)
 
 

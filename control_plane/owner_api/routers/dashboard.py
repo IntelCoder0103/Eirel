@@ -110,7 +110,7 @@ async def get_leaderboard(
     request: Request,
     family_id: str = Query(...),
     run_id: str | None = Query(default=None),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=300, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> LeaderboardResponse:
     family_id = _validate_family_id(family_id)
