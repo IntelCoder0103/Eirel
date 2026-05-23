@@ -717,6 +717,16 @@ class DeploymentManager:
                 submission.build_status = "build_failed" if error else "built"
                 submission.build_error = error
                 submission.build_checked_at = utcnow()
+                # Verify uses the same boot+handshake path the eval pipeline
+                # uses, so a verify failure is authoritative — mirror the
+                # eval-pipeline failure transition (deployment_manager.py
+                # `ensure_deployment_runtime` failure branch) so the dashboard
+                # / CLI / leaderboard, which read `submission.status`, agree
+                # with `build_status`. Success leaves `submission.status`
+                # alone so the eval pipeline still owns the
+                # `→ deployed_for_eval` transition.
+                if error and submission.status not in {"build_failed", "retired"}:
+                    submission.status = "build_failed"
                 submission.updated_at = utcnow()
                 session.commit()
             logger.info(

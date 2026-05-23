@@ -44,14 +44,28 @@ if TYPE_CHECKING:
 # failure mode. Ordered: longest / most-specific first. The raw controller
 # text stays in the DB for operator diagnostics; this map runs only at
 # presentation for miner-facing routes.
+_READINESS_HINT = (
+    "Agent never became ready within the 60s boot window. Most common causes: "
+    "(1) agent binds to 127.0.0.1 instead of 0.0.0.0; "
+    "(2) /healthz (or the manifest-declared health route) isn't wired up or returns non-200; "
+    "(3) heavy startup work (model loads, network calls) blocks the event loop past 60s. "
+    "Run your container locally and confirm `curl http://0.0.0.0:<port>/healthz` returns 200 within 60s of boot."
+)
+
 _BUILD_ERROR_HINTS: tuple[tuple[str, str], ...] = (
     ("CrashLoopBackOff", "Container kept exiting after start. Check your entrypoint, that the agent stays running, and that it binds the expected port."),
     ("ImagePullBackOff", "Image could not be pulled. Verify your Dockerfile builds locally and your archive contents are valid."),
     ("ErrImagePull", "Image pull failed."),
     ("OOMKilled", "Container exceeded its memory budget."),
-    ("handshake", "Agent failed the runtime handshake — the readiness probe never succeeded within the boot window."),
-    ("readiness", "Agent never became ready within the boot window."),
-    ("timed out", "Runtime boot or handshake timed out."),
+    # Order: longest / most-specific phrasings first so they win over shorter
+    # synonyms. "did not become ready" is what the runtime manager actually
+    # writes when the handshake probe times out — the raw text says "ready",
+    # not "readiness", so the bare token below wouldn't match it.
+    ("did not become ready", _READINESS_HINT),
+    ("never became ready", _READINESS_HINT),
+    ("handshake", _READINESS_HINT),
+    ("readiness", _READINESS_HINT),
+    ("timed out", "Runtime boot or handshake timed out within the 60s budget."),
     ("manifest", "Manifest validation failed — check manifest.json."),
 )
 

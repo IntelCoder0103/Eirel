@@ -325,8 +325,39 @@ async def test_verify_build_records_failure_reason(make_services):
         assert sub.build_status == "build_failed"
         assert "image build failed" in (sub.build_error or "")
         assert sub.build_checked_at is not None
+        # The dashboard / CLI / leaderboard read submission.status, so
+        # verify failure must propagate there too (it used to only set
+        # build_status, leaving submission.status stale at "building" or
+        # "received").
+        assert sub.status == "build_failed"
     # Torn down even when the build fails.
     assert f"verify-{sub_id}" in backend.stopped
+
+
+async def test_verify_build_success_leaves_submission_status_for_eval_pipeline(make_services):
+    """Verify success is informational — it must NOT short-circuit the
+    eval-pipeline state machine by flipping submission.status to
+    'deployed_for_eval' or similar. The eval pipeline owns that
+    transition (ensure_deployment_runtime success branch)."""
+    services = make_services()
+    with services.db.sessionmaker() as session:
+        _make_run(session)
+        session.commit()
+
+    hk = "5HKBuOK_" + "K" * 40
+    with services.db.sessionmaker() as session:
+        sub, _dep = _submit(services, session, hotkey=hk)
+        session.commit()
+        sub_id = sub.id
+        initial_status = sub.status  # "received" from create_submission
+
+    await services.verify_submission_build(submission_id=sub_id)
+
+    with services.db.sessionmaker() as session:
+        sub = session.get(ManagedMinerSubmission, sub_id)
+        assert sub.build_status == "built"
+        # status untouched — eval pipeline still owns that transition.
+        assert sub.status == initial_status
 
 
 async def test_verify_build_defers_at_peak_and_retry_recovers(make_services):
@@ -462,6 +493,31 @@ def test_sanitize_build_error_maps_known_k8s_failure_to_friendly_hint():
         assert needle not in sanitized
     # The friendly hint actually helps the miner debug.
     assert "entrypoint" in sanitized.lower() or "exit" in sanitized.lower()
+
+
+def test_sanitize_build_error_maps_runtime_readiness_phrasing_to_readiness_hint():
+    """The runtime manager writes 'did not become ready within 60.0s' on
+    handshake timeout. Until we added that token to _BUILD_ERROR_HINTS,
+    this raw phrasing fell through to the generic fallback and the miner
+    got no useful signal. Pin the mapping so it can't regress."""
+    from control_plane.owner_api.operations.submission_manager import (
+        _sanitize_build_error,
+    )
+
+    raw = (
+        "miner-verify-8cdfa20e-7568-4eee-bc9d-f793b7bae5ad did not become "
+        "ready within 60.0s"
+    )
+    sanitized = _sanitize_build_error(raw)
+    assert sanitized is not None
+    # Maps to the readiness hint, not the generic "Build failed" fallback.
+    lowered = sanitized.lower()
+    assert "0.0.0.0" in lowered  # actionable: bind address
+    assert "/healthz" in lowered  # actionable: health route
+    assert "60s" in lowered  # explicit budget so miner knows the target
+    # No identifier from the raw text leaks through.
+    assert "miner-verify" not in sanitized
+    assert "8cdfa20e" not in sanitized
 
 
 def test_sanitize_build_error_preserves_our_own_deferred_message():
