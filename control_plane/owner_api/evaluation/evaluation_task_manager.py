@@ -831,23 +831,60 @@ class EvaluationTaskManager:
         )
         session.flush()
 
+        # Run-aware (deployment_id, submission_id) lookup. The snapshot
+        # captured at freeze_run_targets time records which deployment +
+        # submission each miner was running when the run opened — this is
+        # the row the leaderboard should attribute the score to, NOT the
+        # miner's current latest deployment (which may have been swapped
+        # in by a resubmission after the run completed).
+        snapshot_member_by_hotkey: dict[str, dict[str, Any]] = {}
+        if snapshot:
+            for member in (snapshot.members_json or []):
+                hk = str(member.get("hotkey") or "")
+                if hk:
+                    snapshot_member_by_hotkey[hk] = (
+                        member.get("metadata") or {}
+                    )
+
         for s in summaries:
-            deployment = session.execute(
-                select(ManagedDeployment)
-                .where(ManagedDeployment.miner_hotkey == s.miner_hotkey)
-                .where(ManagedDeployment.family_id == family_id)
-                .where(ManagedDeployment.status != "retired")
-                .order_by(ManagedDeployment.created_at.desc())
-                .limit(1)
-            ).scalar_one_or_none()
+            member_meta = snapshot_member_by_hotkey.get(s.miner_hotkey) or {}
+            snapshot_deployment_id = member_meta.get("deployment_id")
+            snapshot_submission_id = member_meta.get("submission_id")
+
+            deployment = None
+            if snapshot_deployment_id:
+                deployment = session.get(
+                    ManagedDeployment, snapshot_deployment_id,
+                )
+
+            # Fallback only when the miner isn't in the run snapshot
+            # (e.g. continuous-pool addition that wasn't captured in
+            # members_json). Latest-deployment is intentionally last
+            # resort — log so leaderboard mismatches are debuggable.
             if deployment is None:
-                continue
+                deployment = session.execute(
+                    select(ManagedDeployment)
+                    .where(ManagedDeployment.miner_hotkey == s.miner_hotkey)
+                    .where(ManagedDeployment.family_id == family_id)
+                    .where(ManagedDeployment.status != "retired")
+                    .order_by(ManagedDeployment.created_at.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                if deployment is None:
+                    continue
+                logger.warning(
+                    "score-record: no snapshot member for miner=%s "
+                    "in run=%s family=%s; falling back to latest "
+                    "deployment %s/submission %s",
+                    s.miner_hotkey[:16], run_id, family_id,
+                    deployment.id, deployment.submission_id,
+                )
 
             score_record = DeploymentScoreRecord(
                 run_id=run_id,
                 family_id=family_id,
                 deployment_id=deployment.id,
-                submission_id=deployment.submission_id,
+                submission_id=snapshot_submission_id or deployment.submission_id,
                 miner_hotkey=s.miner_hotkey,
                 deployment_revision=deployment.deployment_revision,
                 raw_score=s.official_family_score or 0.0,
