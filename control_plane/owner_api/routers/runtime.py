@@ -584,12 +584,12 @@ async def _proxy_stream_lines_to_pod(
     if pending_done is None:
         pending_done = {"event": "done", "status": "completed"}
     if cost_tag:
+        meta = pending_done.get("metadata")
+        if not isinstance(meta, dict):
+            meta = {}
+        meta["proxy_cost_tag"] = cost_tag
         cost = await _fetch_proxy_cost(cost_tag)
         if cost is not None:
-            meta = pending_done.get("metadata")
-            if not isinstance(meta, dict):
-                meta = {}
-            meta["proxy_cost_tag"] = cost_tag
             meta["proxy_cost_usd"] = round(float(cost.get("llm_cost_usd") or 0.0), 8)
             meta["proxy_tool_cost_usd"] = round(
                 float(cost.get("tool_cost_usd") or 0.0), 8,
@@ -603,7 +603,7 @@ async def _proxy_stream_lines_to_pod(
                 meta["proxy_cost_by_span"] = {
                     str(k): round(float(v), 8) for k, v in per_span.items()
                 }
-            pending_done["metadata"] = meta
+        pending_done["metadata"] = meta
 
     # Advertise the runtime kind so eiretes knows the pod shape.
     if runtime_kind:

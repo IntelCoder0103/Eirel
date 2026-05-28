@@ -1670,16 +1670,19 @@ async def run_distributed_benchmarks(
                     )
 
                 # Server-attested ledger: which tools did this miner
-                # actually invoke under its job_id? Composite's
+                # actually invoke under its job? Composite's
                 # tool_attestation_factor uses this — fabricated
-                # tool_call frames in the miner's response don't
-                # count, only what the orchestrator's tool services
-                # actually executed.
-                miner_job_id = str(
-                    response_meta.get("job_id")
-                    or run_meta.get("job_id")
-                    or ""
-                )
+                # tool_call frames in the miner's response don't count,
+                # only what the orchestrator's tool services executed.
+                #
+                # Key the lookup on ``proxy_cost_tag`` — the job tag
+                # owner-api stamps (X-Eirel-Job-Id) and the SDK forwards
+                # to the tool services, so it is exactly the key rows are
+                # written under. NEVER the miner-echoed ``job_id``: a
+                # miner can set that to another miner's tag to inherit
+                # their attested tool calls. Absent tag → empty ledger
+                # (fail closed) rather than trusting a miner value.
+                miner_job_id = str(response_meta.get("proxy_cost_tag") or "")
                 ledger_tools = await _fetch_ledger_tools(
                     miner_job_id,
                     owner_url=owner_url,
