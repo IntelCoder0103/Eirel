@@ -176,8 +176,12 @@ def create_app(
         # services. ``record_tool_call`` reads these from kwargs;
         # passing them explicitly per-call keeps the helper stateless.
         app.state.owner_api_url = os.getenv("OWNER_API_URL", "").rstrip("/")
-        app.state.internal_token = os.getenv(
-            "EIREL_INTERNAL_SERVICE_TOKEN", "",
+        # Scoped tool-ledger credential (falls back to the internal token
+        # when unset). Only the tool-platform services hold this; miner
+        # pods do not, so attestation rows can't be forged from miner code.
+        app.state.internal_token = (
+            os.getenv("EIREL_TOOL_LEDGER_TOKEN")
+            or os.getenv("EIREL_INTERNAL_SERVICE_TOKEN", "")
         )
         try:
             yield

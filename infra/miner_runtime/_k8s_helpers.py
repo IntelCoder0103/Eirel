@@ -231,6 +231,7 @@ def _build_k8s_deployment(
     probe_period_seconds: int,
     deployment_id: str | None = None,
     internal_service_token: str = "",
+    checkpoint_service_token: str = "",
     provider_proxy_url: str = "",
     provider_proxy_token: str = "",
 ) -> dict[str, Any]:
@@ -244,6 +245,7 @@ def _build_k8s_deployment(
         artifact_url=image,
         manifest=manifest,
         internal_service_token=internal_service_token,
+        checkpoint_service_token=checkpoint_service_token,
         provider_proxy_url=provider_proxy_url,
         provider_proxy_token=provider_proxy_token,
         assigned_node_name=assigned_node_name,

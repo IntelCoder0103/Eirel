@@ -129,6 +129,7 @@ def _deployment_manifest_common(
     provider_proxy_token: str,
     assigned_node_name: str | None,
     requested_cpu_millis: int,
+    checkpoint_service_token: str = "",
     requested_memory_bytes: int,
     deployment_id: str | None = None,
     readiness_probe_path: str = "/healthz",
@@ -274,19 +275,20 @@ def _deployment_manifest_common(
         miner_env.append(
             {
                 "name": "EIREL_CHECKPOINT_BACKEND_TOKEN",
-                "value": internal_service_token,
+                "value": checkpoint_service_token,
             }
         )
         # Resume-token signing secret. Graph agents use this to mint the
         # token they return on Interrupt; the validator hands it back on
         # the next turn and the SDK decodes it to find the checkpoint.
-        # Reuse the existing miner-internal secret rather than introducing
-        # a new key material — owner-api already owns and rotates it.
+        # Scoped to the checkpoint credential — the miner must never hold
+        # the broad internal token (it also authorizes the attestation
+        # ledger). owner-api owns and rotates the checkpoint token.
         miner_env.append(
             {
                 "name": "EIREL_RESUME_TOKEN_SECRET",
                 "value": os.getenv(
-                    "EIREL_RESUME_TOKEN_SECRET", internal_service_token
+                    "EIREL_RESUME_TOKEN_SECRET", checkpoint_service_token
                 ),
             }
         )
@@ -296,7 +298,6 @@ def _deployment_manifest_common(
     else:
         container["env"] = [
             {"name": "OWNER_API_URL", "value": str(artifact_url)},
-            {"name": "INTERNAL_SERVICE_TOKEN", "value": internal_service_token},
             {"name": "PROVIDER_PROXY_URL", "value": provider_proxy_url},
             {"name": "PROVIDER_PROXY_TOKEN", "value": provider_proxy_token},
             {"name": "MINER_SUBMISSION_ID", "value": submission_id},
@@ -325,13 +326,13 @@ def _deployment_manifest_common(
                     },
                     {
                         "name": "EIREL_CHECKPOINT_BACKEND_TOKEN",
-                        "value": internal_service_token,
+                        "value": checkpoint_service_token,
                     },
                     {
                         "name": "EIREL_RESUME_TOKEN_SECRET",
                         "value": os.getenv(
                             "EIREL_RESUME_TOKEN_SECRET",
-                            internal_service_token,
+                            checkpoint_service_token,
                         ),
                     },
                 ]
@@ -647,7 +648,10 @@ class DockerMinerRuntimeManager(MinerRuntimeManager):
         archive_bytes = kwargs["archive_bytes"]
         manifest = kwargs["manifest"]
         owner_api_url = kwargs["owner_api_url"]
-        internal_service_token = kwargs["internal_service_token"]
+        # Miner pods receive only the scoped checkpoint credential (graph
+        # runtime), never the broad internal token — that one also
+        # authorizes the tool-call attestation ledger.
+        checkpoint_service_token = kwargs.get("checkpoint_service_token", "")
         provider_proxy_url = kwargs["provider_proxy_url"]
         provider_proxy_token = kwargs["provider_proxy_token"]
         run_budget_usd: str = str(kwargs.get("run_budget_usd", "30.0"))
@@ -714,15 +718,26 @@ class DockerMinerRuntimeManager(MinerRuntimeManager):
             "-e",
             f"EIREL_PROVIDER_PROXY_TOKEN={provider_proxy_token}",
             "-e",
-            f"INTERNAL_SERVICE_TOKEN={internal_service_token}",
-            "-e",
             f"EIREL_PROVIDER_PROXY_JOB_ID=miner-{kwargs.get('deployment_id') or submission_id}",
             "-e",
             f"EIREL_RUN_BUDGET_USD={run_budget_usd}",
             "-e",
             f"MINER_SUBMISSION_ID={submission_id}",
-            self._base_image_tag,
         ]
+        # Graph-runtime miners post checkpoints back to owner-api with the
+        # scoped checkpoint credential (never the broad internal token).
+        runtime_kind = str(
+            getattr(getattr(manifest, "runtime", None), "kind", "base_agent")
+            or "base_agent"
+        )
+        deployment_id = kwargs.get("deployment_id") or submission_id
+        if runtime_kind == "graph" and checkpoint_service_token:
+            run_command += [
+                "-e", f"EIREL_CHECKPOINT_NAMESPACE=miner-{deployment_id}",
+                "-e", f"EIREL_CHECKPOINT_BACKEND_TOKEN={checkpoint_service_token}",
+                "-e", f"EIREL_RESUME_TOKEN_SECRET={checkpoint_service_token}",
+            ]
+        run_command.append(self._base_image_tag)
         # If a docker network is configured, attach the miner container to it
         # so compose services (owner-api, validator-engine) can reach it directly.
         if self.docker_network:
@@ -1119,6 +1134,7 @@ class KubernetesMinerRuntimeManager(MinerRuntimeManager):
                 port=port,
                 probe_period_seconds=self._probe_period_seconds,
                 internal_service_token=str(kwargs.get("internal_service_token", "")),
+                checkpoint_service_token=str(kwargs.get("checkpoint_service_token", "")),
                 provider_proxy_url=str(kwargs.get("provider_proxy_url", "")),
                 provider_proxy_token=str(kwargs.get("provider_proxy_token", "")),
             )

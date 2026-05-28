@@ -15,9 +15,10 @@ Routes:
     GET     /v1/internal/checkpoints/{thread_id}/history    (paginated list)
     DELETE  /v1/internal/checkpoints/{thread_id}            (purge thread)
 
-All routes are guarded by ``require_internal_service_token`` so only
-co-located eirel-ai components (the miner pod, the orchestrator) can
-write or read.
+All routes are guarded by ``require_checkpoint_write_token``: graph
+miners hold the scoped checkpoint credential, trusted in-network callers
+may use the broad internal token. Neither path can reach the tool-call
+attestation ledger — that endpoint requires the internal token only.
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from control_plane.owner_api.dependencies import require_internal_service_token
+from control_plane.owner_api.dependencies import require_checkpoint_write_token
 from control_plane.owner_api.managed import ManagedOwnerServices
 from shared.common.models import (
     ConversationThread,
@@ -126,7 +127,7 @@ async def write_checkpoint(
     request: Request,
     thread_id: str,
     body: CheckpointWriteRequest,
-    _token: None = Depends(require_internal_service_token),
+    _token: None = Depends(require_checkpoint_write_token),
 ) -> CheckpointResponse:
     services: ManagedOwnerServices = request.app.state.services
     namespace = request.headers.get("X-Eirel-Checkpoint-Namespace")
@@ -202,7 +203,7 @@ async def write_checkpoint(
 async def read_latest_checkpoint(
     request: Request,
     thread_id: str,
-    _token: None = Depends(require_internal_service_token),
+    _token: None = Depends(require_checkpoint_write_token),
 ) -> CheckpointResponse:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:
@@ -226,7 +227,7 @@ async def read_checkpoint_history(
     thread_id: str,
     limit: int = Query(default=50, ge=1, le=500),
     checkpoint_id: str | None = Query(default=None),
-    _token: None = Depends(require_internal_service_token),
+    _token: None = Depends(require_checkpoint_write_token),
 ) -> CheckpointHistoryResponse:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:
@@ -245,7 +246,7 @@ async def read_checkpoint_history(
 async def delete_thread_checkpoints(
     request: Request,
     thread_id: str,
-    _token: None = Depends(require_internal_service_token),
+    _token: None = Depends(require_checkpoint_write_token),
 ) -> dict[str, Any]:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:

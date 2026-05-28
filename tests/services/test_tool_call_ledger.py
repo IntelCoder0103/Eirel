@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -139,3 +140,101 @@ async def test_record_tool_call_reaches_owner_api(monkeypatch):
     assert body["latency_ms"] == 120
     assert body["cost_usd"] == 0.003
     assert body["status"] == "ok"
+
+
+async def test_record_tool_call_prefers_scoped_ledger_token(monkeypatch):
+    """The helper sends the scoped EIREL_TOOL_LEDGER_TOKEN when set, in
+    preference to the broad internal token — so the ledger write carries a
+    credential miner pods never hold."""
+    monkeypatch.setenv("EIREL_TOOL_LEDGER_TOKEN", "ledger-tok")
+    monkeypatch.setenv("EIREL_INTERNAL_SERVICE_TOKEN", "internal-tok")
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["auth"] = request.headers.get("authorization", "")
+        return httpx.Response(201, json={"id": "row-1"})
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    class StubAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = transport
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "tool_platforms._record_tool_call.httpx.AsyncClient", StubAsyncClient
+    )
+
+    await record_tool_call(
+        job_id="job-7",
+        tool_name="web_search",
+        args={"q": "x"},
+        owner_api_url="http://owner.test",
+        # no explicit token → falls back to env; scoped token wins.
+    )
+    assert captured["auth"] == "Bearer ledger-tok"
+
+
+# -- Endpoint credential isolation (F-1 ledger-forgery fix) -----------------
+
+
+def _fake_request(*, authorization: str, settings: SimpleNamespace):
+    return SimpleNamespace(
+        headers={"Authorization": authorization},
+        app=SimpleNamespace(
+            state=SimpleNamespace(services=SimpleNamespace(settings=settings))
+        ),
+    )
+
+
+def test_tool_ledger_dep_rejects_leaked_internal_token():
+    """When a DISTINCT tool-ledger token is configured, the broad internal
+    token (e.g. one leaked into a miner pod) must NOT authorize a ledger
+    write. Only the scoped tool-ledger token is accepted."""
+    from fastapi import HTTPException
+
+    from control_plane.owner_api.dependencies import require_tool_ledger_token
+
+    settings = SimpleNamespace(
+        tool_ledger_token="ledger-tok", internal_service_token="internal-tok"
+    )
+
+    # The scoped token is accepted.
+    require_tool_ledger_token(
+        _fake_request(authorization="Bearer ledger-tok", settings=settings)
+    )
+
+    # The leaked internal token is rejected — this is the forgery fix.
+    with pytest.raises(HTTPException) as exc:
+        require_tool_ledger_token(
+            _fake_request(authorization="Bearer internal-tok", settings=settings)
+        )
+    assert exc.value.status_code == 401
+
+
+def test_checkpoint_dep_does_not_authorize_ledger_token():
+    """A checkpoint-only credential must not be accepted by the ledger
+    endpoint, and vice-versa: the two scopes never overlap."""
+    from fastapi import HTTPException
+
+    from control_plane.owner_api.dependencies import (
+        require_checkpoint_write_token,
+        require_tool_ledger_token,
+    )
+
+    settings = SimpleNamespace(
+        tool_ledger_token="ledger-tok",
+        checkpoint_service_token="ckpt-tok",
+        internal_service_token="internal-tok",
+    )
+
+    # Checkpoint token works on the checkpoint dep...
+    require_checkpoint_write_token(
+        _fake_request(authorization="Bearer ckpt-tok", settings=settings)
+    )
+    # ...but is rejected by the ledger dep.
+    with pytest.raises(HTTPException):
+        require_tool_ledger_token(
+            _fake_request(authorization="Bearer ckpt-tok", settings=settings)
+        )

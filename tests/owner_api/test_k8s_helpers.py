@@ -203,7 +203,9 @@ def test_manifest_omits_envfrom_when_shared_secret_none():
     _, container = _get_deployment_and_container(manifests)
     assert "envFrom" not in container
     env_names = {e["name"] for e in container["env"]}
-    assert "INTERNAL_SERVICE_TOKEN" in env_names
+    # The broad internal token must NEVER be injected into a miner pod —
+    # it also authorizes the tool-call attestation ledger. (F-1 forgery fix.)
+    assert "INTERNAL_SERVICE_TOKEN" not in env_names
     assert "PROVIDER_PROXY_URL" in env_names
 
 

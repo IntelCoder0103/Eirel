@@ -301,7 +301,15 @@ class BaremetalDockerMinerRuntimeManager(MinerRuntimeManager):
         manifest = kwargs["manifest"]
         provider_proxy_url: str = self._provider_proxy_url_override or kwargs.get("provider_proxy_url", "")
         provider_proxy_token: str = kwargs.get("provider_proxy_token", "")
-        internal_service_token: str = kwargs.get("internal_service_token", "")
+        # Miner pods receive only the scoped checkpoint credential (graph
+        # runtime), never the broad internal token — that one also
+        # authorizes the tool-call attestation ledger.
+        checkpoint_service_token: str = kwargs.get("checkpoint_service_token", "")
+        deployment_id: str = str(kwargs.get("deployment_id") or submission_id)
+        runtime_kind = str(
+            getattr(getattr(manifest, "runtime", None), "kind", "base_agent")
+            or "base_agent"
+        )
         assigned_node_name: str | None = kwargs.get("assigned_node_name")
         requested_cpu_millis = int(kwargs.get("requested_cpu_millis", 0) or 0)
         requested_memory_bytes = int(kwargs.get("requested_memory_bytes", 0) or 0)
@@ -355,10 +363,17 @@ class BaremetalDockerMinerRuntimeManager(MinerRuntimeManager):
             "-e", f"MINER_MODEL={getattr(inference, 'model', 'gpt-4.1-mini')}",
             "-e", f"PROVIDER_PROXY_URL={provider_proxy_url}",
             "-e", f"PROVIDER_PROXY_TOKEN={provider_proxy_token}",
-            "-e", f"INTERNAL_SERVICE_TOKEN={internal_service_token}",
             "-e", f"MINER_SUBMISSION_ID={submission_id}",
-            self._base_image_tag,
         ]
+        # Graph-runtime miners post checkpoints back with the scoped
+        # checkpoint credential (never the broad internal token).
+        if runtime_kind == "graph" and checkpoint_service_token:
+            run_args += [
+                "-e", f"EIREL_CHECKPOINT_NAMESPACE=miner-{deployment_id}",
+                "-e", f"EIREL_CHECKPOINT_BACKEND_TOKEN={checkpoint_service_token}",
+                "-e", f"EIREL_RESUME_TOKEN_SECRET={checkpoint_service_token}",
+            ]
+        run_args.append(self._base_image_tag)
         await run_remote_docker(node=node, docker_args=run_args)
 
         # 5. Get assigned port

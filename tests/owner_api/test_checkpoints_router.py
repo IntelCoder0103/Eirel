@@ -278,12 +278,16 @@ async def test_router_requires_internal_service_token(tmp_path, monkeypatch):
         _seed_deployment(session)
 
     app = FastAPI()
-    # require_internal_service_token reads
-    # request.app.state.services.settings.internal_service_token, so
-    # mirror that shape.
+    # require_checkpoint_write_token reads both
+    # settings.checkpoint_service_token and settings.internal_service_token;
+    # mirror that shape. With no scoped token set, the broad internal token
+    # still authorizes checkpoint writes (the compatibility fallback).
     app.state.services = SimpleNamespace(
         db=db,
-        settings=SimpleNamespace(internal_service_token="the-secret"),
+        settings=SimpleNamespace(
+            checkpoint_service_token="",
+            internal_service_token="the-secret",
+        ),
     )
     app.include_router(router)
 

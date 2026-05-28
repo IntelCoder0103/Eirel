@@ -64,6 +64,36 @@ def require_internal_service_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid internal authorization")
 
 
+def require_checkpoint_write_token(request: Request) -> None:
+    """Gate the miner-facing checkpoints router.
+
+    Accepts the scoped ``checkpoint_service_token`` (what graph miners are
+    given) OR the broad ``internal_service_token`` (trusted in-network
+    callers). Deliberately NOT shared with the tool-call attestation ledger:
+    a miner holding only the checkpoint token cannot forge ledger rows.
+    """
+    settings = request.app.state.services.settings
+    provided = request.headers.get("Authorization", "")
+    for expected in (settings.checkpoint_service_token, settings.internal_service_token):
+        if expected and hmac.compare_digest(provided, f"Bearer {expected}"):
+            return
+    raise HTTPException(status_code=401, detail="invalid checkpoint authorization")
+
+
+def require_tool_ledger_token(request: Request) -> None:
+    """Gate the server-attested tool-call ledger write endpoint.
+
+    Requires the scoped ``tool_ledger_token`` (held only by the trusted
+    tool-platform services). When the operator sets a value distinct from
+    ``internal_service_token``, a leaked internal token — including one
+    mounted into a miner pod — cannot forge attestation rows.
+    """
+    expected = request.app.state.services.settings.tool_ledger_token
+    provided = request.headers.get("Authorization", "")
+    if not expected or not hmac.compare_digest(provided, f"Bearer {expected}"):
+        raise HTTPException(status_code=401, detail="invalid tool-ledger authorization")
+
+
 def get_services(request: Request) -> ManagedOwnerServices:
     return request.app.state.services
 

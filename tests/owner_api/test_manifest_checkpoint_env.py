@@ -50,6 +50,7 @@ def test_graph_runtime_injects_checkpoint_env(monkeypatch):
         artifact_url="img:test",
         manifest=_fake_manifest(kind="graph"),
         internal_service_token="svc-token",
+        checkpoint_service_token="ckpt-token",
         provider_proxy_url="http://proxy:8082",
         provider_proxy_token="proxy-tok",
         assigned_node_name=None,
@@ -61,8 +62,12 @@ def test_graph_runtime_injects_checkpoint_env(monkeypatch):
 
     assert env.get("EIREL_CHECKPOINT_BACKEND_URL") == "http://owner-api:8080"
     assert env.get("EIREL_CHECKPOINT_NAMESPACE") == "miner-deploy-42"
-    assert env.get("EIREL_CHECKPOINT_BACKEND_TOKEN") == "svc-token"
+    # Miner pods get the scoped checkpoint credential, NEVER the broad
+    # internal token (which also authorizes the tool-call attestation ledger).
+    assert env.get("EIREL_CHECKPOINT_BACKEND_TOKEN") == "ckpt-token"
     assert env.get("EIREL_RESUME_TOKEN_SECRET") == "rotation-key"
+    # The internal token must not leak into the miner pod under any name.
+    assert "svc-token" not in env.values()
 
 
 def test_base_agent_runtime_skips_checkpoint_env():

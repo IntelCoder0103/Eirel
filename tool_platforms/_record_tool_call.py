@@ -10,7 +10,10 @@ write is a dropped attestation signal for one item; the upside of
 fail-open is that the tool platform stays available when owner-api hiccups.
 
 The owner-api endpoint is ``POST /v1/internal/eval/tool_calls`` with the
-``EIREL_INTERNAL_SERVICE_TOKEN`` bearer.
+``EIREL_TOOL_LEDGER_TOKEN`` bearer (falling back to
+``EIREL_INTERNAL_SERVICE_TOKEN`` when the scoped token is unset). Only the
+trusted tool-platform services hold this credential — miner pods do not —
+so attestation rows cannot be forged from miner code.
 """
 from __future__ import annotations
 
@@ -70,7 +73,11 @@ async def record_tool_call(
     url = owner_api_url or os.getenv("EIREL_OWNER_API_URL", "")
     if not url:
         return
-    token = owner_api_token or os.getenv("EIREL_INTERNAL_SERVICE_TOKEN", "")
+    token = (
+        owner_api_token
+        or os.getenv("EIREL_TOOL_LEDGER_TOKEN")
+        or os.getenv("EIREL_INTERNAL_SERVICE_TOKEN", "")
+    )
     args_dict = args or {}
     payload = {
         "job_id": job_id,

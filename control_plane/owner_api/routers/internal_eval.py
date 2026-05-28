@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from control_plane.owner_api.dependencies import (
-    require_internal_service_token,
+    require_tool_ledger_token,
     signature_dependency,
     validator_dependency,
 )
@@ -121,7 +121,7 @@ def _row_to_model(row: OrchestratorToolCallLog) -> ToolCallLogRow:
 async def write_tool_call(
     request: Request,
     body: ToolCallLogWriteRequest,
-    _token: None = Depends(require_internal_service_token),
+    _token: None = Depends(require_tool_ledger_token),
 ) -> ToolCallLogRow:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:

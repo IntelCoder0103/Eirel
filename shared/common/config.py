@@ -515,6 +515,25 @@ class Settings:
     internal_service_token: str = field(
         default_factory=lambda: os.getenv("EIREL_INTERNAL_SERVICE_TOKEN", "")
     )
+    # Scoped credential for the miner-facing checkpoints router only.
+    # Distinct from internal_service_token on purpose: graph miners must be
+    # able to write their own checkpoints, but must never hold a credential
+    # that also authorizes the tool-call attestation ledger. Falls back to
+    # empty (not the internal token) so the two never re-conflate.
+    checkpoint_service_token: str = field(
+        default_factory=lambda: os.getenv("EIREL_CHECKPOINT_SERVICE_TOKEN", "")
+    )
+    # Scoped credential for the server-attested tool-call ledger write
+    # endpoint. Only the trusted tool-platform services should hold it.
+    # Falls back to the internal token for zero-config compatibility; set a
+    # DISTINCT value to fully isolate the ledger from a leaked internal
+    # token (e.g. one mounted into a miner pod via a shared Secret).
+    tool_ledger_token: str = field(
+        default_factory=lambda: (
+            os.getenv("EIREL_TOOL_LEDGER_TOKEN")
+            or os.getenv("EIREL_INTERNAL_SERVICE_TOKEN", "")
+        )
+    )
     object_storage_backend: str = field(
         default_factory=lambda: os.getenv("OBJECT_STORAGE_BACKEND", "filesystem")
     )
