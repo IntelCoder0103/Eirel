@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -11,6 +12,7 @@ from fastapi import HTTPException, Request
 
 from shared.common.models import ValidatorRecord
 from shared.common.security import SignatureVerifier, authenticate_request
+from shared.common.checkpoint_token import verify_checkpoint_token
 from shared.common.exceptions import WorkflowEpisodeCancelledError, WorkflowEpisodeLeaseFencedError
 from control_plane.owner_api.managed import ManagedOwnerServices
 
@@ -64,19 +66,44 @@ def require_internal_service_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid internal authorization")
 
 
-def require_checkpoint_write_token(request: Request) -> None:
+@dataclass(frozen=True)
+class CheckpointAuth:
+    """Result of authenticating a checkpoints-router request.
+
+    ``deployment_id is None`` means a trusted in-network caller (the
+    orchestrator, via the internal token) with access to any namespace.
+    A non-None value is a graph miner bound to exactly that deployment —
+    the router must reject any namespace/row that doesn't match it.
+    """
+    deployment_id: str | None
+
+    @property
+    def is_trusted(self) -> bool:
+        return self.deployment_id is None
+
+
+def require_checkpoint_write_token(request: Request) -> CheckpointAuth:
     """Gate the miner-facing checkpoints router.
 
-    Accepts the scoped ``checkpoint_service_token`` (what graph miners are
-    given) OR the broad ``internal_service_token`` (trusted in-network
-    callers). Deliberately NOT shared with the tool-call attestation ledger:
-    a miner holding only the checkpoint token cannot forge ledger rows.
+    Two accepted credentials, deliberately NOT shared with the tool-call
+    attestation ledger (a miner holding these cannot forge ledger rows):
+
+      * the broad ``internal_service_token`` → trusted caller, any namespace
+        (the orchestrator pins multi-turn flows across deployments);
+      * a per-deployment token minted from ``checkpoint_service_token`` →
+        bound to one deployment. The signing key never leaves owner-api, so
+        a miner cannot mint a token for a deployment it doesn't own.
     """
     settings = request.app.state.services.settings
     provided = request.headers.get("Authorization", "")
-    for expected in (settings.checkpoint_service_token, settings.internal_service_token):
-        if expected and hmac.compare_digest(provided, f"Bearer {expected}"):
-            return
+    internal = settings.internal_service_token
+    if internal and hmac.compare_digest(provided, f"Bearer {internal}"):
+        return CheckpointAuth(deployment_id=None)
+
+    bearer = provided[len("Bearer "):] if provided.startswith("Bearer ") else ""
+    bound = verify_checkpoint_token(bearer, signing_key=settings.checkpoint_service_token)
+    if bound:
+        return CheckpointAuth(deployment_id=bound)
     raise HTTPException(status_code=401, detail="invalid checkpoint authorization")
 
 

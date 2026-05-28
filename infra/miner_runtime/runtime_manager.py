@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from shared.common.checkpoint_token import mint_checkpoint_token
 from ._k8s_helpers import (
     DeploymentStatus,
     DeploymentStatusCode,
@@ -263,6 +264,12 @@ def _deployment_manifest_common(
             "EIREL_CHECKPOINT_BACKEND_URL",
             os.getenv("OWNER_API_URL", ""),
         )
+        # Per-deployment checkpoint token: bound to THIS deployment so the
+        # miner can't touch another miner's checkpoint namespace. The
+        # signing key (checkpoint_service_token) stays server-side.
+        checkpoint_token = mint_checkpoint_token(
+            deployment_id=deployment_id, signing_key=checkpoint_service_token,
+        )
         miner_env.append(
             {"name": "EIREL_CHECKPOINT_BACKEND_URL", "value": backend_url}
         )
@@ -275,20 +282,19 @@ def _deployment_manifest_common(
         miner_env.append(
             {
                 "name": "EIREL_CHECKPOINT_BACKEND_TOKEN",
-                "value": checkpoint_service_token,
+                "value": checkpoint_token,
             }
         )
         # Resume-token signing secret. Graph agents use this to mint the
         # token they return on Interrupt; the validator hands it back on
         # the next turn and the SDK decodes it to find the checkpoint.
-        # Scoped to the checkpoint credential — the miner must never hold
-        # the broad internal token (it also authorizes the attestation
-        # ledger). owner-api owns and rotates the checkpoint token.
+        # Per-deployment so the secret isn't shared across miners; never
+        # the broad internal token (it also authorizes the ledger).
         miner_env.append(
             {
                 "name": "EIREL_RESUME_TOKEN_SECRET",
                 "value": os.getenv(
-                    "EIREL_RESUME_TOKEN_SECRET", checkpoint_service_token
+                    "EIREL_RESUME_TOKEN_SECRET", checkpoint_token
                 ),
             }
         )
@@ -317,6 +323,9 @@ def _deployment_manifest_common(
                 "EIREL_CHECKPOINT_BACKEND_URL",
                 os.getenv("OWNER_API_URL", ""),
             )
+            checkpoint_token = mint_checkpoint_token(
+                deployment_id=deployment_id, signing_key=checkpoint_service_token,
+            )
             container["env"].extend(
                 [
                     {"name": "EIREL_CHECKPOINT_BACKEND_URL", "value": backend_url},
@@ -326,13 +335,13 @@ def _deployment_manifest_common(
                     },
                     {
                         "name": "EIREL_CHECKPOINT_BACKEND_TOKEN",
-                        "value": checkpoint_service_token,
+                        "value": checkpoint_token,
                     },
                     {
                         "name": "EIREL_RESUME_TOKEN_SECRET",
                         "value": os.getenv(
                             "EIREL_RESUME_TOKEN_SECRET",
-                            checkpoint_service_token,
+                            checkpoint_token,
                         ),
                     },
                 ]
@@ -724,18 +733,23 @@ class DockerMinerRuntimeManager(MinerRuntimeManager):
             "-e",
             f"MINER_SUBMISSION_ID={submission_id}",
         ]
-        # Graph-runtime miners post checkpoints back to owner-api with the
-        # scoped checkpoint credential (never the broad internal token).
+        # Graph-runtime miners post checkpoints back to owner-api with a
+        # per-deployment token (bound to this deployment so it can't touch
+        # another miner's namespace); never the broad internal token.
         runtime_kind = str(
             getattr(getattr(manifest, "runtime", None), "kind", "base_agent")
             or "base_agent"
         )
         deployment_id = kwargs.get("deployment_id") or submission_id
         if runtime_kind == "graph" and checkpoint_service_token:
+            checkpoint_token = mint_checkpoint_token(
+                deployment_id=str(deployment_id),
+                signing_key=checkpoint_service_token,
+            )
             run_command += [
                 "-e", f"EIREL_CHECKPOINT_NAMESPACE=miner-{deployment_id}",
-                "-e", f"EIREL_CHECKPOINT_BACKEND_TOKEN={checkpoint_service_token}",
-                "-e", f"EIREL_RESUME_TOKEN_SECRET={checkpoint_service_token}",
+                "-e", f"EIREL_CHECKPOINT_BACKEND_TOKEN={checkpoint_token}",
+                "-e", f"EIREL_RESUME_TOKEN_SECRET={checkpoint_token}",
             ]
         run_command.append(self._base_image_tag)
         # If a docker network is configured, attach the miner container to it

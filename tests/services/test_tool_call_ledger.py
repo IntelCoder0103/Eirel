@@ -214,10 +214,11 @@ def test_tool_ledger_dep_rejects_leaked_internal_token():
 
 
 def test_checkpoint_dep_does_not_authorize_ledger_token():
-    """A checkpoint-only credential must not be accepted by the ledger
-    endpoint, and vice-versa: the two scopes never overlap."""
+    """A per-deployment checkpoint credential must not be accepted by the
+    ledger endpoint, and vice-versa: the two scopes never overlap."""
     from fastapi import HTTPException
 
+    from shared.common.checkpoint_token import mint_checkpoint_token
     from control_plane.owner_api.dependencies import (
         require_checkpoint_write_token,
         require_tool_ledger_token,
@@ -225,16 +226,26 @@ def test_checkpoint_dep_does_not_authorize_ledger_token():
 
     settings = SimpleNamespace(
         tool_ledger_token="ledger-tok",
-        checkpoint_service_token="ckpt-tok",
+        checkpoint_service_token="sign-key",
         internal_service_token="internal-tok",
     )
 
-    # Checkpoint token works on the checkpoint dep...
-    require_checkpoint_write_token(
-        _fake_request(authorization="Bearer ckpt-tok", settings=settings)
+    # A minted per-deployment token works on the checkpoint dep and binds
+    # to its deployment...
+    ckpt_token = mint_checkpoint_token(deployment_id="dep-1", signing_key="sign-key")
+    auth = require_checkpoint_write_token(
+        _fake_request(authorization=f"Bearer {ckpt_token}", settings=settings)
     )
+    assert auth.deployment_id == "dep-1"
+
     # ...but is rejected by the ledger dep.
     with pytest.raises(HTTPException):
         require_tool_ledger_token(
-            _fake_request(authorization="Bearer ckpt-tok", settings=settings)
+            _fake_request(authorization=f"Bearer {ckpt_token}", settings=settings)
+        )
+
+    # And the ledger token is not a valid checkpoint credential either.
+    with pytest.raises(HTTPException):
+        require_checkpoint_write_token(
+            _fake_request(authorization="Bearer ledger-tok", settings=settings)
         )

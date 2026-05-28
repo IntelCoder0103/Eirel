@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from shared.common.checkpoint_token import mint_checkpoint_token
 from control_plane.owner_api.baremetal_inventory import BaremetalNode, parse_ansible_inventory
 from infra.miner_runtime.remote_command import (
     RemoteCommandError,
@@ -365,13 +366,18 @@ class BaremetalDockerMinerRuntimeManager(MinerRuntimeManager):
             "-e", f"PROVIDER_PROXY_TOKEN={provider_proxy_token}",
             "-e", f"MINER_SUBMISSION_ID={submission_id}",
         ]
-        # Graph-runtime miners post checkpoints back with the scoped
-        # checkpoint credential (never the broad internal token).
+        # Graph-runtime miners post checkpoints back with a per-deployment
+        # token (bound to this deployment so it can't touch another miner's
+        # namespace); never the broad internal token.
         if runtime_kind == "graph" and checkpoint_service_token:
+            checkpoint_token = mint_checkpoint_token(
+                deployment_id=str(deployment_id),
+                signing_key=checkpoint_service_token,
+            )
             run_args += [
                 "-e", f"EIREL_CHECKPOINT_NAMESPACE=miner-{deployment_id}",
-                "-e", f"EIREL_CHECKPOINT_BACKEND_TOKEN={checkpoint_service_token}",
-                "-e", f"EIREL_RESUME_TOKEN_SECRET={checkpoint_service_token}",
+                "-e", f"EIREL_CHECKPOINT_BACKEND_TOKEN={checkpoint_token}",
+                "-e", f"EIREL_RESUME_TOKEN_SECRET={checkpoint_token}",
             ]
         run_args.append(self._base_image_tag)
         await run_remote_docker(node=node, docker_args=run_args)

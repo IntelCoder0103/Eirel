@@ -31,7 +31,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from control_plane.owner_api.dependencies import require_checkpoint_write_token
+from control_plane.owner_api.dependencies import (
+    CheckpointAuth,
+    require_checkpoint_write_token,
+)
 from control_plane.owner_api.managed import ManagedOwnerServices
 from shared.common.models import (
     ConversationThread,
@@ -127,11 +130,18 @@ async def write_checkpoint(
     request: Request,
     thread_id: str,
     body: CheckpointWriteRequest,
-    _token: None = Depends(require_checkpoint_write_token),
+    auth: CheckpointAuth = Depends(require_checkpoint_write_token),
 ) -> CheckpointResponse:
     services: ManagedOwnerServices = request.app.state.services
     namespace = request.headers.get("X-Eirel-Checkpoint-Namespace")
     deployment_id, family_id = _resolve_deployment_id(services, namespace=namespace)
+    # A bound (miner) token may only write its OWN deployment's namespace;
+    # trusted in-network callers (internal token) may write any.
+    if not auth.is_trusted and auth.deployment_id != deployment_id:
+        raise HTTPException(
+            status_code=403,
+            detail="checkpoint namespace does not match the authenticated deployment",
+        )
 
     try:
         blob = base64.b64decode(body.state.encode("ascii"))
@@ -203,16 +213,16 @@ async def write_checkpoint(
 async def read_latest_checkpoint(
     request: Request,
     thread_id: str,
-    _token: None = Depends(require_checkpoint_write_token),
+    auth: CheckpointAuth = Depends(require_checkpoint_write_token),
 ) -> CheckpointResponse:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:
-        row = session.scalar(
-            select(GraphCheckpoint)
-            .where(GraphCheckpoint.thread_id == thread_id)
-            .order_by(GraphCheckpoint.created_at.desc())
-            .limit(1)
-        )
+        stmt = select(GraphCheckpoint).where(GraphCheckpoint.thread_id == thread_id)
+        # A bound (miner) token only ever sees its own deployment's rows;
+        # a foreign thread_id then simply reads as "not found".
+        if not auth.is_trusted:
+            stmt = stmt.where(GraphCheckpoint.deployment_id == auth.deployment_id)
+        row = session.scalar(stmt.order_by(GraphCheckpoint.created_at.desc()).limit(1))
         if row is None:
             raise HTTPException(status_code=404, detail="no checkpoint for thread")
         return _row_to_response(row)
@@ -227,11 +237,14 @@ async def read_checkpoint_history(
     thread_id: str,
     limit: int = Query(default=50, ge=1, le=500),
     checkpoint_id: str | None = Query(default=None),
-    _token: None = Depends(require_checkpoint_write_token),
+    auth: CheckpointAuth = Depends(require_checkpoint_write_token),
 ) -> CheckpointHistoryResponse:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:
         stmt = select(GraphCheckpoint).where(GraphCheckpoint.thread_id == thread_id)
+        # A bound (miner) token only ever sees its own deployment's rows.
+        if not auth.is_trusted:
+            stmt = stmt.where(GraphCheckpoint.deployment_id == auth.deployment_id)
         if checkpoint_id is not None:
             stmt = stmt.where(GraphCheckpoint.checkpoint_id == checkpoint_id)
         stmt = stmt.order_by(GraphCheckpoint.created_at.desc()).limit(limit)
@@ -246,19 +259,22 @@ async def read_checkpoint_history(
 async def delete_thread_checkpoints(
     request: Request,
     thread_id: str,
-    _token: None = Depends(require_checkpoint_write_token),
+    auth: CheckpointAuth = Depends(require_checkpoint_write_token),
 ) -> dict[str, Any]:
     services: ManagedOwnerServices = request.app.state.services
     with services.db.sessionmaker() as session:
-        rows = list(
-            session.scalars(
-                select(GraphCheckpoint).where(GraphCheckpoint.thread_id == thread_id)
-            )
-        )
+        stmt = select(GraphCheckpoint).where(GraphCheckpoint.thread_id == thread_id)
+        # A bound (miner) token may only delete its own deployment's rows,
+        # so a foreign thread_id deletes nothing.
+        if not auth.is_trusted:
+            stmt = stmt.where(GraphCheckpoint.deployment_id == auth.deployment_id)
+        rows = list(session.scalars(stmt))
         for row in rows:
             session.delete(row)
         thread = session.get(ConversationThread, thread_id)
-        if thread is not None:
+        if thread is not None and (
+            auth.is_trusted or thread.deployment_id == auth.deployment_id
+        ):
             session.delete(thread)
         session.commit()
     return {"deleted": len(rows), "thread_id": thread_id}

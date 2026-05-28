@@ -22,6 +22,7 @@ from shared.common.models import (
     ManagedDeployment,
     ManagedMinerSubmission,
 )
+from control_plane.owner_api.dependencies import CheckpointAuth
 from control_plane.owner_api.routers.checkpoints import (
     CheckpointWriteRequest,
     delete_thread_checkpoints,
@@ -29,6 +30,10 @@ from control_plane.owner_api.routers.checkpoints import (
     read_latest_checkpoint,
     write_checkpoint,
 )
+
+# Trusted (internal-token) caller — bypasses the per-deployment binding,
+# matching the orchestrator's cross-deployment access.
+_TRUSTED = CheckpointAuth(deployment_id=None)
 
 
 # -- Fixtures ---------------------------------------------------------------
@@ -107,7 +112,7 @@ async def test_write_checkpoint_persists_and_anchors_thread(tmp_path):
         pending_writes=[],
         metadata={"step": 1},
     )
-    response = await write_checkpoint(req, "thread-1", body, _token=None)
+    response = await write_checkpoint(req, "thread-1", body, auth=_TRUSTED)
     assert response.checkpoint_id == "cp-1"
     assert response.thread_id == "thread-1"
     assert response.node == "planner"
@@ -138,8 +143,8 @@ async def test_write_checkpoint_is_idempotent_on_replay(tmp_path):
         node="planner",
         state=_b64_state({"x": 1}),
     )
-    first = await write_checkpoint(req, "thread-replay", body, _token=None)
-    second = await write_checkpoint(req, "thread-replay", body, _token=None)
+    first = await write_checkpoint(req, "thread-replay", body, auth=_TRUSTED)
+    second = await write_checkpoint(req, "thread-replay", body, auth=_TRUSTED)
     assert first.checkpoint_id == second.checkpoint_id
     with db.sessionmaker() as session:
         rows = session.query(GraphCheckpoint).all()
@@ -158,7 +163,7 @@ async def test_write_checkpoint_rejects_oversized_blob(tmp_path):
         checkpoint_id="cp-x", parent_id=None, node="big", state=huge,
     )
     with pytest.raises(HTTPException) as excinfo:
-        await write_checkpoint(req, "thread-big", body, _token=None)
+        await write_checkpoint(req, "thread-big", body, auth=_TRUSTED)
     assert excinfo.value.status_code == 413
 
 
@@ -174,7 +179,7 @@ async def test_write_checkpoint_rejects_missing_namespace_header(tmp_path):
         state=_b64_state({"x": 1}),
     )
     with pytest.raises(HTTPException) as excinfo:
-        await write_checkpoint(req, "thread-no-ns", body, _token=None)
+        await write_checkpoint(req, "thread-no-ns", body, auth=_TRUSTED)
     assert excinfo.value.status_code == 400
 
 
@@ -188,7 +193,7 @@ async def test_write_checkpoint_rejects_unknown_deployment(tmp_path):
         state=_b64_state({"x": 1}),
     )
     with pytest.raises(HTTPException) as excinfo:
-        await write_checkpoint(req, "thread-x", body, _token=None)
+        await write_checkpoint(req, "thread-x", body, auth=_TRUSTED)
     assert excinfo.value.status_code == 404
 
 
@@ -207,9 +212,9 @@ async def test_read_latest_returns_most_recent(tmp_path):
             node=f"n{i}",
             state=_b64_state({"step": i}),
         )
-        await write_checkpoint(req, "thread-h", body, _token=None)
+        await write_checkpoint(req, "thread-h", body, auth=_TRUSTED)
 
-    latest = await read_latest_checkpoint(req, "thread-h", _token=None)
+    latest = await read_latest_checkpoint(req, "thread-h", auth=_TRUSTED)
     assert latest.checkpoint_id == "cp-2"
     decoded = json.loads(base64.b64decode(latest.state.encode("ascii")).decode("utf-8"))
     assert decoded == {"step": 2}
@@ -229,14 +234,14 @@ async def test_read_history_orders_newest_first(tmp_path):
                 checkpoint_id=f"cp-{i}", parent_id=None, node=f"n{i}",
                 state=_b64_state({"i": i}),
             ),
-            _token=None,
+            auth=_TRUSTED,
         )
         # Ensure created_at is monotonically distinct on fast hardware —
         # the schema's default=utcnow can collide at sub-millisecond
         # resolution, making ORDER BY created_at non-deterministic.
         await asyncio.sleep(0.01)
     history = await read_checkpoint_history(
-        req, "thread-h", limit=10, checkpoint_id=None, _token=None,
+        req, "thread-h", limit=10, checkpoint_id=None, auth=_TRUSTED,
     )
     assert [item.checkpoint_id for item in history.items] == ["cp-2", "cp-1", "cp-0"]
 
@@ -253,16 +258,127 @@ async def test_delete_thread_purges_rows_and_anchor(tmp_path):
                 checkpoint_id=f"cp-{i}", parent_id=None, node=f"n{i}",
                 state=_b64_state({"i": i}),
             ),
-            _token=None,
+            auth=_TRUSTED,
         )
-    res = await delete_thread_checkpoints(req, "thread-d", _token=None)
+    res = await delete_thread_checkpoints(req, "thread-d", auth=_TRUSTED)
     assert res == {"deleted": 2, "thread_id": "thread-d"}
     with db.sessionmaker() as session:
         assert session.query(GraphCheckpoint).count() == 0
         assert session.get(ConversationThread, "thread-d") is None
 
 
+# -- Per-deployment binding (cross-tenant isolation) ------------------------
+
+
+async def test_bound_miner_cannot_write_another_deployments_namespace(tmp_path):
+    from fastapi import HTTPException
+
+    db = _make_db(tmp_path)
+    with db.sessionmaker() as session:
+        _seed_deployment(session, deployment_id="deploy-A")
+        _seed_deployment(session, deployment_id="deploy-B")
+
+    # Token bound to deploy-A, aimed at deploy-B's namespace → 403.
+    auth_a = CheckpointAuth(deployment_id="deploy-A")
+    req = _make_request(db=db, namespace="miner-deploy-B")
+    body = CheckpointWriteRequest(
+        checkpoint_id="cp-x", parent_id=None, node="x", state=_b64_state({"x": 1}),
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        await write_checkpoint(req, "thread-cross", body, auth=auth_a)
+    assert excinfo.value.status_code == 403
+
+    # Same token on its OWN namespace → allowed.
+    req_own = _make_request(db=db, namespace="miner-deploy-A")
+    resp = await write_checkpoint(req_own, "thread-own", body, auth=auth_a)
+    assert resp.checkpoint_id == "cp-x"
+
+
+async def test_bound_miner_cannot_read_or_delete_another_deployments_thread(tmp_path):
+    db = _make_db(tmp_path)
+    with db.sessionmaker() as session:
+        _seed_deployment(session, deployment_id="deploy-A")
+        _seed_deployment(session, deployment_id="deploy-B")
+
+    # deploy-B writes a checkpoint on its thread (trusted write to set it up).
+    req_b = _make_request(db=db, namespace="miner-deploy-B")
+    await write_checkpoint(
+        req_b, "thread-b",
+        CheckpointWriteRequest(
+            checkpoint_id="cp-b", parent_id=None, node="n", state=_b64_state({"x": 1}),
+        ),
+        auth=CheckpointAuth(deployment_id="deploy-B"),
+    )
+
+    # deploy-A (bound) tries to read deploy-B's thread → scoped out → 404.
+    from fastapi import HTTPException
+
+    auth_a = CheckpointAuth(deployment_id="deploy-A")
+    req = _make_request(db=db)
+    with pytest.raises(HTTPException) as excinfo:
+        await read_latest_checkpoint(req, "thread-b", auth=auth_a)
+    assert excinfo.value.status_code == 404
+
+    hist = await read_checkpoint_history(req, "thread-b", limit=10, checkpoint_id=None, auth=auth_a)
+    assert hist.items == []
+
+    # deploy-A's delete touches none of deploy-B's rows.
+    res = await delete_thread_checkpoints(req, "thread-b", auth=auth_a)
+    assert res["deleted"] == 0
+    with db.sessionmaker() as session:
+        assert session.query(GraphCheckpoint).count() == 1  # deploy-B's row intact
+
+
 # -- Auth wiring (real app) -------------------------------------------------
+
+
+async def test_router_accepts_minted_token_and_rejects_foreign_namespace(tmp_path, monkeypatch):
+    """End-to-end: a per-deployment token authorizes its own namespace and
+    is rejected against another deployment's namespace."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from shared.common.checkpoint_token import mint_checkpoint_token
+    from control_plane.owner_api.routers.checkpoints import router
+
+    db = _make_db(tmp_path)
+    with db.sessionmaker() as session:
+        _seed_deployment(session, deployment_id="deploy-A")
+        _seed_deployment(session, deployment_id="deploy-B")
+
+    app = FastAPI()
+    app.state.services = SimpleNamespace(
+        db=db,
+        settings=SimpleNamespace(
+            checkpoint_service_token="sign-key",
+            internal_service_token="the-secret",
+        ),
+    )
+    app.include_router(router)
+
+    token_a = mint_checkpoint_token(deployment_id="deploy-A", signing_key="sign-key")
+    body = {"checkpoint_id": "cp-1", "parent_id": None, "node": "x", "state": _b64_state({"x": 1})}
+    with TestClient(app) as client:
+        # Own namespace → authorized + written.
+        resp = client.post(
+            "/v1/internal/checkpoints/thread-a",
+            json=body,
+            headers={
+                "Authorization": f"Bearer {token_a}",
+                "X-Eirel-Checkpoint-Namespace": "miner-deploy-A",
+            },
+        )
+        assert resp.status_code == 200
+        # Another deployment's namespace → 403 (bound token mismatch).
+        resp = client.post(
+            "/v1/internal/checkpoints/thread-b",
+            json=body,
+            headers={
+                "Authorization": f"Bearer {token_a}",
+                "X-Eirel-Checkpoint-Namespace": "miner-deploy-B",
+            },
+        )
+        assert resp.status_code == 403
 
 
 async def test_router_requires_internal_service_token(tmp_path, monkeypatch):
