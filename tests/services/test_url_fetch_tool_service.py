@@ -158,6 +158,50 @@ async def test_service_accepts_master_bearer(monkeypatch, fake_redis_ledger):
 # -- Service: SSRF integration ---------------------------------------------
 
 
+async def test_per_job_token_bound_to_its_job(monkeypatch, fake_redis_ledger):
+    """With a signing key set, a per-job token authorizes ONLY its own job.
+
+    This is the cross-tenant fix: a miner holding a token for its own job
+    can't call the tool under another miner's X-Eirel-Job-Id.
+    """
+    from shared.common.job_token import generate_job_token
+
+    monkeypatch.setenv("EIREL_URL_FETCH_API_TOKEN", "master")
+    monkeypatch.setenv("EIREL_TOOL_JOB_SIGNING_KEY", "sign-key")
+    token_job1 = generate_job_token("sign-key", "job-1")
+
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200, content=b"<html><body>ok</body></html>",
+            headers={"content-type": "text/html"},
+        ),
+    )
+    app = create_app(transport=transport)
+    async with app.router.lifespan_context(app):
+        asgi = ASGITransport(app=app)
+        async with AsyncClient(transport=asgi, base_url="http://testserver") as client:
+            # Token used for its own job → authorized.
+            ok = await client.post(
+                "/v1/fetch", json={"url": "https://example.com"},
+                headers={"Authorization": f"Bearer {token_job1}", "X-Eirel-Job-Id": "job-1"},
+            )
+            assert ok.status_code == 200, ok.text
+            # Same token presented for a DIFFERENT job → rejected.
+            denied = await client.post(
+                "/v1/fetch", json={"url": "https://example.com"},
+                headers={"Authorization": f"Bearer {token_job1}", "X-Eirel-Job-Id": "job-2"},
+            )
+            assert denied.status_code == 401
+            # A token derived from the master (legacy) no longer works when a
+            # distinct signing key is configured.
+            legacy = generate_job_token("master", "job-1")
+            legacy_resp = await client.post(
+                "/v1/fetch", json={"url": "https://example.com"},
+                headers={"Authorization": f"Bearer {legacy}", "X-Eirel-Job-Id": "job-1"},
+            )
+            assert legacy_resp.status_code == 401
+
+
 async def test_service_ssrf_blocks_loopback(monkeypatch, fake_redis_ledger):
     monkeypatch.setenv("EIREL_URL_FETCH_API_TOKEN", "tok")
     app = create_app()

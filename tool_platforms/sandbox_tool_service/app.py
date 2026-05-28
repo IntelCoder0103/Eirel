@@ -51,6 +51,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.auth_token = os.getenv("EIREL_SANDBOX_TOOL_API_TOKEN", "")
+        # Dedicated key for verifying per-job tokens owner-api mints for
+        # miners (so the master token alone no longer authorizes an arbitrary
+        # job_id from miner-reachable callers).
+        app.state.tool_job_signing_key = os.getenv("EIREL_TOOL_JOB_SIGNING_KEY", "")
         app.state.default_max_requests = int(
             os.getenv("EIREL_SANDBOX_TOOL_DEFAULT_MAX_REQUESTS", "12")
         )
@@ -103,11 +107,16 @@ def create_app(
         auth_token: str = app.state.auth_token
         if not auth_token:
             return
+        # Trusted in-network callers (orchestrator) present the master token.
         if authorization == f"Bearer {auth_token}":
             return
+        # Miners present a per-job token bound to X-Eirel-Job-Id, signed with
+        # the dedicated key when set (owner-api mints it; miners never hold
+        # the key) so a miner can't authenticate under another miner's job.
         if x_eirel_job_id and authorization:
             bearer = authorization.removeprefix("Bearer ").strip()
-            if verify_job_token(auth_token, x_eirel_job_id.strip(), bearer):
+            verify_key = getattr(app.state, "tool_job_signing_key", "") or auth_token
+            if verify_job_token(verify_key, x_eirel_job_id.strip(), bearer):
                 return
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 from shared.common.manifest import SubmissionManifest
 from shared.common.models import ManagedDeployment, ManagedMinerSubmission, ServingDeployment
+from shared.common.job_token import generate_job_token
 from eirel.schemas import AgentInvocationRequest, AgentInvocationResponse
 from control_plane.owner_api.dependencies import (
     ensure_candidate_runtime_available,
@@ -57,6 +58,10 @@ _PROVIDER_PROXY_URL = os.getenv(
     "EIREL_PROVIDER_PROXY_URL", "http://provider-proxy:8092"
 ).rstrip("/")
 _PROVIDER_PROXY_TOKEN = os.getenv("EIREL_PROVIDER_PROXY_TOKEN", "")
+# Signing key for per-job tool tokens. owner-api hands the miner a token
+# bound to this request's job tag; the tool services verify it. The miner
+# never holds the signing key, so it can only authenticate as its own job.
+_TOOL_JOB_SIGNING_KEY = os.getenv("EIREL_TOOL_JOB_SIGNING_KEY", "")
 
 
 def _build_cost_tag(*, deployment_id: str, payload: dict[str, Any]) -> str:
@@ -523,7 +528,16 @@ async def _proxy_stream_lines_to_pod(
     non-``done`` events pass through byte-for-byte to the caller.
     """
     url = f"{pod_endpoint.rstrip('/')}/v1/agent/infer/stream"
-    headers = {"X-Eirel-Job-Id": cost_tag} if cost_tag else {}
+    headers: dict[str, str] = {}
+    if cost_tag:
+        headers["X-Eirel-Job-Id"] = cost_tag
+        # Per-job tool credential bound to this exact job tag. The miner
+        # forwards it to the tool services; it cannot authenticate as any
+        # other miner's job because it never holds the signing key.
+        if _TOOL_JOB_SIGNING_KEY:
+            headers["X-Eirel-Job-Token"] = generate_job_token(
+                _TOOL_JOB_SIGNING_KEY, cost_tag,
+            )
     pending_done: dict[str, Any] | None = None
     trace_buffer: list[dict[str, Any]] = []
     timeout = (

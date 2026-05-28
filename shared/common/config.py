@@ -534,6 +534,14 @@ class Settings:
             or os.getenv("EIREL_INTERNAL_SERVICE_TOKEN", "")
         )
     )
+    # Signing key for per-job tool tokens. owner-api mints a token bound to
+    # each request's job tag and hands it to the miner; the tool services
+    # verify against this same key. Shared only between owner-api and the
+    # tool platform — never injected into a miner pod. When unset, the tool
+    # services fall back to their legacy master-token-derived per-job tokens.
+    tool_job_signing_key: str = field(
+        default_factory=lambda: os.getenv("EIREL_TOOL_JOB_SIGNING_KEY", "")
+    )
     object_storage_backend: str = field(
         default_factory=lambda: os.getenv("OBJECT_STORAGE_BACKEND", "filesystem")
     )

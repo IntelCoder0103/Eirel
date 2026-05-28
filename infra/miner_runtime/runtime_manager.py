@@ -311,7 +311,9 @@ def _deployment_manifest_common(
             {"name": "MINER_INVOKE_PATH", "value": invoke_path},
             {"name": "EIREL_PROVIDER_PROXY_JOB_ID", "value": _job_id},
             {"name": "SANDBOX_TOOL_URL", "value": os.getenv("EIREL_SANDBOX_TOOL_SERVICE_URL", "http://sandbox-tool-service:8091")},
-            {"name": "SANDBOX_TOOL_TOKEN", "value": os.getenv("EIREL_SANDBOX_TOOL_SERVICE_TOKEN", "")},
+            # No master tool token: miners authenticate to tool services with
+            # the per-request per-job token owner-api stamps (X-Eirel-Job-Token),
+            # so they can't call tools under another miner's job tag.
             {"name": "EIREL_URL_FETCH_URL", "value": os.getenv("EIREL_URL_FETCH_TOOL_URL", "http://url-fetch-tool-service:8087")},
             {"name": "EIREL_RAG_URL", "value": os.getenv("EIREL_RAG_TOOL_URL", "http://rag-tool-service:8088")},
         ]
