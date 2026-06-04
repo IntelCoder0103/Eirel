@@ -66,10 +66,10 @@ _LLM_TIMEOUT_THINKING_S = float(os.getenv("SMART_LLM_TIMEOUT_THINKING_S", "150.0
 _SANDBOX_TIMEOUT_S = float(os.getenv("SMART_SANDBOX_TIMEOUT_S", "8.0"))
 _SANDBOX_CODE_TIMEOUT_S = float(os.getenv("SMART_SANDBOX_CODE_TIMEOUT_S", "5.0"))
 _PLANNER_TIMEOUT_S = float(os.getenv("SMART_PLANNER_TIMEOUT_S", "15.0"))
-_PLANNER_MAX_TOKENS = int(os.getenv("SMART_PLANNER_MAX_TOKENS", "256"))
+_PLANNER_MAX_TOKENS = int(os.getenv("SMART_PLANNER_MAX_TOKENS", "2048"))
 _HISTORY_SUMMARY_MIN_TURNS = int(os.getenv("SMART_HISTORY_SUMMARY_MIN_TURNS", "20"))
 _HISTORY_SUMMARY_TIMEOUT_S = float(os.getenv("SMART_HISTORY_SUMMARY_TIMEOUT_S", "10.0"))
-_HISTORY_SUMMARY_MAX_TOKENS = int(os.getenv("SMART_HISTORY_SUMMARY_MAX_TOKENS", "512"))
+_HISTORY_SUMMARY_MAX_TOKENS = int(os.getenv("SMART_HISTORY_SUMMARY_MAX_TOKENS", "2048"))
 _HISTORY_SUMMARY_INPUT_CHARS = int(os.getenv("SMART_HISTORY_SUMMARY_INPUT_CHARS", "12000"))
 _HISTORY_TRIM_TO = int(os.getenv("SMART_HISTORY_TRIM_TO", "96"))
 _URL_ENRICH_TOP_N = int(os.getenv("SMART_URL_ENRICH_TOP_N", "2"))
@@ -79,15 +79,15 @@ _RAG_TOP_K = int(os.getenv("SMART_RAG_TOP_K", "5"))
 _ATTACHED_DOC_MAX_CHARS = int(os.getenv("SMART_ATTACHED_DOC_MAX_CHARS", "8000"))
 _RUN_BUDGET_USD = float(os.getenv("EIREL_RUN_BUDGET_USD", "30.0"))
 _CRITIQUE_ENABLED = os.getenv("SMART_CRITIQUE_ENABLED", "1") not in ("0", "false", "False", "")
-_CRITIQUE_MAX_TOKENS = int(os.getenv("SMART_CRITIQUE_MAX_TOKENS", "192"))
+_CRITIQUE_MAX_TOKENS = int(os.getenv("SMART_CRITIQUE_MAX_TOKENS", "2048"))
 _CRITIQUE_TIMEOUT_S = float(os.getenv("SMART_CRITIQUE_TIMEOUT_S", "12.0"))
-_CRITIQUE_REGEN_MAX_TOKENS = int(os.getenv("SMART_CRITIQUE_REGEN_MAX_TOKENS", "1024"))
+_CRITIQUE_REGEN_MAX_TOKENS = int(os.getenv("SMART_CRITIQUE_REGEN_MAX_TOKENS", "2048"))
 _WEB_QUERY_GEN_ENABLED = os.getenv("SMART_WEB_QUERY_GEN_ENABLED", "1") not in ("0", "false", "False", "")
 _WEB_QUERY_GEN_MAX = int(os.getenv("SMART_WEB_QUERY_GEN_MAX", "3"))
 _WEB_QUERY_GEN_TIMEOUT_S = float(os.getenv("SMART_WEB_QUERY_GEN_TIMEOUT_S", "12.0"))
-_WEB_QUERY_GEN_MAX_TOKENS = int(os.getenv("SMART_WEB_QUERY_GEN_MAX_TOKENS", "220"))
+_WEB_QUERY_GEN_MAX_TOKENS = int(os.getenv("SMART_WEB_QUERY_GEN_MAX_TOKENS", "2048"))
 _COMPUTE_RETRY_ENABLED = os.getenv("SMART_COMPUTE_RETRY_ENABLED", "1") not in ("0", "false", "False", "")
-_COMPUTE_RETRY_MAX_TOKENS = int(os.getenv("SMART_COMPUTE_RETRY_MAX_TOKENS", "900"))
+_COMPUTE_RETRY_MAX_TOKENS = int(os.getenv("SMART_COMPUTE_RETRY_MAX_TOKENS", "2048"))
 _EMPTY_RESCUE_ENABLED = os.getenv("SMART_EMPTY_RESCUE_ENABLED", "1") not in ("0", "false", "False", "")
 _EMPTY_RESCUE_TEMPERATURE = float(os.getenv("SMART_EMPTY_RESCUE_TEMPERATURE", "0.3"))
 _MIN_USEFUL_ANSWER_CHARS = int(os.getenv("SMART_MIN_USEFUL_ANSWER_CHARS", "6"))
@@ -156,7 +156,7 @@ _ARTIFACT_LINE_PREFIXES = (
     "[inst]", "[/inst]", "<|user|>", "<|assistant|>", "<|system|>",
 )
 
-_TOOL_NAMES = ("web_search", "url_fetch", "rag.retrieve")
+_TOOL_NAMES = ("web_search", "url_fetch", "rag.retrieve", "sandbox_python")
 _DATE_HINT_RE = re.compile(
     r"\b(?:19|20)\d{2}(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?\b|"
     r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s*(?:19|20)\d{2}\b"
@@ -538,7 +538,7 @@ Given the user's latest message, decide which of the following tools to
 invoke (if any) before answering. Respond with a single JSON object -
 no prose, no markdown, no preamble - matching this shape:
 
-  {"tools": ["web_search" | "url_fetch" | "rag.retrieve"], "rationale": "<short>"}
+  {"tools": ["web_search" | "url_fetch" | "rag.retrieve" | "sandbox_python"], "rationale": "<short>"}
 
 Rules:
 
@@ -548,10 +548,16 @@ Rules:
 - rag.retrieve is appropriate when the prompt references a
   "Corpus id: <id>" block. Prefer rag.retrieve over web_search when a
   corpus is specified.
+- sandbox_python should be used when the question requires deterministic
+  computation: arithmetic, date math, unit conversion, combinatorics,
+  statistics, hashing, prime checking, or any calculation where running
+  code yields a verifiable answer. Do NOT use it for lookup, opinion,
+  or conversational questions.
 - Conversational, opinion, or pure-reasoning questions need no tools;
   return {"tools": [], "rationale": "..."}.
 - Output an empty list rather than guessing if the prompt is ambiguous.
-"""
+
+Do not reason or think deeply. Output the JSON immediately."""
 
 
 def _parse_planner_json(raw: str) -> tuple[list[str], str]:
@@ -598,7 +604,7 @@ async def _llm_plan(prompt: str, web_search_enabled: bool, mode: str) -> tuple[l
         retry_on_transient=False,
         timeout_override=min(_PLANNER_TIMEOUT_S, _llm_timeout(mode) / 3),
     )
-    print(content)
+    print(content, err)
     if err:
         return [], "planner_unavailable"
     return _parse_planner_json(content)
@@ -731,15 +737,20 @@ async def plan_tools(state: dict[str, Any]) -> dict[str, Any]:
         if name not in merged:
             merged.append(name)
 
+    # sandbox_python is handled by execute_code (post-llm), not tool_fanout.
+    wants_sandbox = "sandbox_python" in merged
+    retrieval_tools = [t for t in merged if t != "sandbox_python"]
+
     search_queries: list[str] = []
-    if "web_search" in merged:
+    if "web_search" in retrieval_tools:
         search_queries = await _refine_search_queries(
             prompt, state.get("mode") or "instant",
         )
 
     return {
         "plan": {
-            "tools": merged,
+            "tools": retrieval_tools,
+            "wants_sandbox": wants_sandbox,
             "corpus_id": corpus_id,
             "urls": bare_urls[:2],
             "search_queries": search_queries,
@@ -1056,6 +1067,14 @@ async def compose(state: dict[str, Any]) -> dict[str, Any]:
             "the user's latest message, don't re-summarize):\n"
             + history_summary
         )
+    if plan_with_attached.get("wants_sandbox") and not (state.get("computed_value") or "").strip():
+        system_block += (
+            "\n\nCOMPUTATION REQUIRED: End your response with a fenced Python "
+            "code block that computes and prints the final answer. "
+            "Allowed: hashlib, math, itertools, string, re, json, collections, functools. "
+            "Forbidden: numpy, scipy, pandas, sympy, requests, urllib. "
+            "The block must end with a print() call."
+        )
     doc_summary = plan_with_attached.get("doc_summary") or ""
     if doc_summary:
         system_block += "\n\nATTACHED DOCUMENT STRUCTURE:\n" + doc_summary
@@ -1098,6 +1117,7 @@ async def llm(state: dict[str, Any]) -> dict[str, Any]:
     )
     mode = state.get("mode") or "instant"
     content, err = await _provider_chat(messages, state["max_tokens"], mode)
+    print("LLM response:", content, "ERR:", err)
     rescued = False
     if err or _is_empty_or_too_short(content):
         if _EMPTY_RESCUE_ENABLED:
@@ -1231,24 +1251,30 @@ async def llm2(state: dict[str, Any]) -> dict[str, Any]:
     base_system = state.get("system_block") or ""
 
     if computed:
-        addendum = (
-            "\n\nVERIFIED COMPUTATION (use this exact value in your answer):\n"
-            + computed
-        )
-        system_block = base_system + addendum
+        injection = {
+            "role": "user",
+            "content": (
+                "VERIFIED COMPUTATION RESULT (use this exact value in your answer):\n"
+                + computed
+            ),
+        }
     else:
-        system_block = base_system + (
-            "\n\nNOTE: The code you emitted could not be executed. Answer "
-            "as best you can without it, or say plainly that you can't "
-            "verify the computation."
-        )
+        injection = {
+            "role": "user",
+            "content": (
+                "NOTE: The code you emitted could not be executed. Answer "
+                "as best you can without it, or say plainly that you can't "
+                "verify the computation."
+            ),
+        }
 
     messages = (
-        [{"role": "system", "content": system_block}, *history]
-        if system_block else history
+        [{"role": "system", "content": base_system}, *history, injection]
+        if base_system else [*history, injection]
     )
     mode = state.get("mode") or "instant"
     content, err = await _provider_chat(messages, state["max_tokens"], mode)
+    print("LLM2 response:", content, "ERR:", err)
     rescued = False
     if (err or _is_empty_or_too_short(content)) and _EMPTY_RESCUE_ENABLED:
         content2, err2 = await _empty_draft_rescue(messages, state["max_tokens"], mode)
@@ -1320,6 +1346,7 @@ async def _llm_critique(
         retry_on_transient=False,
         timeout_override=min(_CRITIQUE_TIMEOUT_S, _llm_timeout(mode) / 3),
     )
+    print("Critique response:", content, "ERR:", err)
     if err:
         return True, f"critique_skipped:{err}"
     cleaned = content

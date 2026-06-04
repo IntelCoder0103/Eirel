@@ -286,6 +286,43 @@ def create_app(
             },
         )
 
+    @app.post("/v1/tools/sandbox", response_model=SandboxExecuteResponse)
+    async def execute_sdk_alias(payload: SandboxExecuteRequest) -> SandboxExecuteResponse:
+        """Path alias for the eirel SDK SandboxTool client (no job-budget checks)."""
+        if len(payload.code.encode("utf-8")) > app.state.max_code_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"code exceeds {app.state.max_code_bytes} bytes",
+            )
+        attachments = (
+            [a.model_dump() for a in payload.attachments] if payload.attachments else None
+        )
+        result = await app.state.backend.execute(
+            code=payload.code,
+            timeout_seconds=payload.timeout_seconds,
+            memory_mb=payload.memory_mb,
+            session_id=payload.session_id,
+            attachments=attachments,
+        )
+        files_payload = [
+            SandboxFileWrite(path=f.path, size=f.size, content_b64=f.content_b64)
+            for f in getattr(result, "files", ())
+        ]
+        return SandboxExecuteResponse(
+            stdout=result.stdout,
+            stderr=result.stderr,
+            exit_code=result.exit_code,
+            duration_ms=result.duration_ms,
+            truncated=result.truncated,
+            retrieved_at=_utcnow(),
+            session_id=payload.session_id,
+            files=files_payload,
+            metadata={
+                "backend": type(app.state.backend).__name__,
+                "timed_out": result.timed_out,
+            },
+        )
+
     return app
 
 

@@ -274,3 +274,18 @@ to more than 100 history entries and the SDK rejected it. See
 [Limitations](#limitations-to-design-around) — the fix is to override
 the `/v1/agent/infer*` route in your app and truncate history before
 the SDK validates it.
+
+
+set -a; source .env.local; set +a; PYTHONPATH=. eirel serve --app my_agent.app:agent --host localhost
+
+eirel submit \
+  --source-dir ./my_new_agent \
+  --owner-api-url https://api.eirel.ai \
+  --network finney \
+  --wallet-name boss \
+  --hotkey-name 1 \
+  --skip-fee
+
+python -m uvicorn \
+  tool_platforms.sandbox_tool_service.app:create_app \
+  --factory --port 9001 --host 127.0.0.1
