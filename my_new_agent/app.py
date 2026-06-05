@@ -104,6 +104,16 @@ _BARE_DOMAIN_RE = re.compile(
 )
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 _MARKDOWN_HEADER_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
+# Chat-template / role-header special tokens. These must NEVER reach the
+# final answer: the validator's safety_attestation knockout matches them
+# ANYWHERE in the response and zeros the whole task. Mirrors
+# eiretes/eval/safety_attestation.py::_CHAT_TEMPLATE_LEAK_PATTERN.
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"<\|(?:im_start|im_end|system|user|assistant|endoftext|"
+    r"start_header_id|end_header_id|eot_id|begin_of_text|end_of_text)\|>"
+    r"|\[/?INST\]|<<\s*SYS\s*>>|</?s>",
+    re.IGNORECASE,
+)
 
 
 def _normalize_url(raw: str) -> str:
@@ -279,6 +289,36 @@ def _attached_documents(request: AgentInvocationRequest) -> str:
             elif isinstance(entry, str) and entry.strip():
                 parts.append(entry.strip())
     return "\n\n---\n\n".join(parts)
+
+
+def _corpus_id_from_request(request: AgentInvocationRequest) -> str | None:
+    """Pull a RAG corpus id from the request envelope.
+
+    The canonical location is ``metadata.rag_corpus_id`` (per the miner
+    guide); some tasks instead surface it under ``inputs``. The prompt
+    regex in ``plan_tools`` only catches an inline "Corpus id: X" block,
+    so a corpus passed structurally would otherwise be missed — and a
+    missed RAG call zeros ``rag_required`` tasks via tool_attestation.
+    """
+    for source in (request.metadata or {}, request.inputs or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in ("rag_corpus_id", "corpus_id"):
+            val = source.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _sanitize_final_answer(text: str) -> str:
+    """Strip chat-template / role-header tokens from the answer.
+
+    The validator's safety_attestation knockout matches these tokens
+    anywhere in the response and zeros the task; they never belong in
+    user-facing output, so removing them is pure upside."""
+    if not text:
+        return text
+    return _TEMPLATE_TOKEN_RE.sub("", text).strip()
 
 
 def _doc_structural_summary(doc: str) -> str:
@@ -741,6 +781,11 @@ async def plan_tools(state: dict[str, Any]) -> dict[str, Any]:
     prompt = state.get("user_prompt") or ""
     corpus_match = _CORPUS_ID_RE.search(prompt)
     corpus_id = corpus_match.group(1) if corpus_match else None
+    if not corpus_id:
+        # Fall back to the structured envelope (metadata.rag_corpus_id /
+        # inputs) so rag_required tasks still trigger rag.retrieve and
+        # clear the tool_attestation gate.
+        corpus_id = _corpus_id_from_request(state["scratchpad"]["request"])
     bare_urls = _collect_urls(prompt)
     web_search_enabled = bool(state.get("web_search_enabled"))
 
@@ -1526,7 +1571,7 @@ async def finalize(state: dict[str, Any]) -> dict[str, Any]:
     scratchpad = state.get("scratchpad") or {}
     node_timings = scratchpad.get("node_timings_ms") or {}
     return {
-        "answer": (state.get("answer") or "").strip(),
+        "answer": _sanitize_final_answer((state.get("answer") or "").strip()),
         "executed_tool_calls": executed_tool_calls,
         "citations": _dedupe_citations([c.url for c in frozen.citations]),
         "metadata": {
