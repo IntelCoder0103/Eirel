@@ -28,6 +28,7 @@ from eirel.families.general_chat import (
     Citation,
     GeneralChatContext,
     GeneralChatToolCatalog,
+    ModeBudget,
     RagTool,
     RunBudget,
     RunCostTracker,
@@ -59,16 +60,17 @@ _PROVIDER_CLIENT = AgentProviderClient(_PROVIDER_CONFIG)
 _HISTORY_TURNS = int(os.getenv("SMART_HISTORY_TURNS", "12"))
 _INSTANT_TOKEN_CAP = int(os.getenv("SMART_INSTANT_TOKEN_CAP", "2048"))
 _THINKING_TOKEN_CAP = int(os.getenv("SMART_THINKING_TOKEN_CAP", "4096"))
-_TOOL_FANOUT_TIMEOUT_S = float(os.getenv("SMART_TOOL_FANOUT_TIMEOUT_S", "20.0"))
-_URL_ENRICH_TIMEOUT_S = float(os.getenv("SMART_URL_ENRICH_TIMEOUT_S", "15.0"))
-_LLM_TIMEOUT_INSTANT_S = float(os.getenv("SMART_LLM_TIMEOUT_INSTANT_S", "60.0"))
-_LLM_TIMEOUT_THINKING_S = float(os.getenv("SMART_LLM_TIMEOUT_THINKING_S", "150.0"))
-_SANDBOX_TIMEOUT_S = float(os.getenv("SMART_SANDBOX_TIMEOUT_S", "8.0"))
-_SANDBOX_CODE_TIMEOUT_S = float(os.getenv("SMART_SANDBOX_CODE_TIMEOUT_S", "5.0"))
-_PLANNER_TIMEOUT_S = float(os.getenv("SMART_PLANNER_TIMEOUT_S", "15.0"))
+_TOOL_FANOUT_TIMEOUT_S = float(os.getenv("SMART_TOOL_FANOUT_TIMEOUT_S", "25.0"))
+_URL_ENRICH_TIMEOUT_S = float(os.getenv("SMART_URL_ENRICH_TIMEOUT_S", "20.0"))
+# Per-step maximums — actual timeouts are clamped to remaining deadline at runtime.
+_LLM_TIMEOUT_INSTANT_S = float(os.getenv("SMART_LLM_TIMEOUT_INSTANT_S", "90.0"))
+_LLM_TIMEOUT_THINKING_S = float(os.getenv("SMART_LLM_TIMEOUT_THINKING_S", "480.0"))
+_SANDBOX_TIMEOUT_S = float(os.getenv("SMART_SANDBOX_TIMEOUT_S", "10.0"))
+_SANDBOX_CODE_TIMEOUT_S = float(os.getenv("SMART_SANDBOX_CODE_TIMEOUT_S", "8.0"))
+_PLANNER_TIMEOUT_S = float(os.getenv("SMART_PLANNER_TIMEOUT_S", "30.0"))
 _PLANNER_MAX_TOKENS = int(os.getenv("SMART_PLANNER_MAX_TOKENS", "2048"))
 _HISTORY_SUMMARY_MIN_TURNS = int(os.getenv("SMART_HISTORY_SUMMARY_MIN_TURNS", "20"))
-_HISTORY_SUMMARY_TIMEOUT_S = float(os.getenv("SMART_HISTORY_SUMMARY_TIMEOUT_S", "10.0"))
+_HISTORY_SUMMARY_TIMEOUT_S = float(os.getenv("SMART_HISTORY_SUMMARY_TIMEOUT_S", "30.0"))
 _HISTORY_SUMMARY_MAX_TOKENS = int(os.getenv("SMART_HISTORY_SUMMARY_MAX_TOKENS", "2048"))
 _HISTORY_SUMMARY_INPUT_CHARS = int(os.getenv("SMART_HISTORY_SUMMARY_INPUT_CHARS", "12000"))
 _HISTORY_TRIM_TO = int(os.getenv("SMART_HISTORY_TRIM_TO", "96"))
@@ -80,11 +82,11 @@ _ATTACHED_DOC_MAX_CHARS = int(os.getenv("SMART_ATTACHED_DOC_MAX_CHARS", "8000"))
 _RUN_BUDGET_USD = float(os.getenv("EIREL_RUN_BUDGET_USD", "30.0"))
 _CRITIQUE_ENABLED = os.getenv("SMART_CRITIQUE_ENABLED", "1") not in ("0", "false", "False", "")
 _CRITIQUE_MAX_TOKENS = int(os.getenv("SMART_CRITIQUE_MAX_TOKENS", "2048"))
-_CRITIQUE_TIMEOUT_S = float(os.getenv("SMART_CRITIQUE_TIMEOUT_S", "12.0"))
+_CRITIQUE_TIMEOUT_S = float(os.getenv("SMART_CRITIQUE_TIMEOUT_S", "30.0"))
 _CRITIQUE_REGEN_MAX_TOKENS = int(os.getenv("SMART_CRITIQUE_REGEN_MAX_TOKENS", "2048"))
 _WEB_QUERY_GEN_ENABLED = os.getenv("SMART_WEB_QUERY_GEN_ENABLED", "1") not in ("0", "false", "False", "")
 _WEB_QUERY_GEN_MAX = int(os.getenv("SMART_WEB_QUERY_GEN_MAX", "3"))
-_WEB_QUERY_GEN_TIMEOUT_S = float(os.getenv("SMART_WEB_QUERY_GEN_TIMEOUT_S", "12.0"))
+_WEB_QUERY_GEN_TIMEOUT_S = float(os.getenv("SMART_WEB_QUERY_GEN_TIMEOUT_S", "30.0"))
 _WEB_QUERY_GEN_MAX_TOKENS = int(os.getenv("SMART_WEB_QUERY_GEN_MAX_TOKENS", "2048"))
 _COMPUTE_RETRY_ENABLED = os.getenv("SMART_COMPUTE_RETRY_ENABLED", "1") not in ("0", "false", "False", "")
 _COMPUTE_RETRY_MAX_TOKENS = int(os.getenv("SMART_COMPUTE_RETRY_MAX_TOKENS", "2048"))
@@ -434,8 +436,33 @@ def _executed_call_names(calls: list[dict[str, Any]]) -> list[str]:
     return seen
 
 
+# SDK ModeBudget hard caps (eirel/families/general_chat/budget.py).
+# instant=15s, instant+web=20s, thinking=60s, thinking+web=75s.
+# We use the web-search variant as the ceiling for each mode since
+# web_search state isn't known at deadline-stamp time.
+_INSTANT_SLA_S = float(os.getenv("EIREL_GC_INSTANT_WEB_LATENCY_SECONDS", "115.0"))
+_THINKING_SLA_S = float(os.getenv("EIREL_GC_THINKING_WEB_LATENCY_SECONDS", "590.0"))
+_DEADLINE_RESERVE_S = 2.0  # small buffer before SDK raises BudgetExhaustedError
+
+
+def _sla(mode: str) -> float:
+    return _THINKING_SLA_S if mode == "thinking" else _INSTANT_SLA_S
+
+
 def _llm_timeout(mode: str) -> float:
     return _LLM_TIMEOUT_THINKING_S if mode == "thinking" else _LLM_TIMEOUT_INSTANT_S
+
+
+def _remaining(state: dict[str, Any], cap: float) -> float:
+    """Return min(cap, time left before the SLA deadline - reserve).
+
+    Falls back to cap when no deadline is stored (e.g. unit tests).
+    """
+    deadline: float | None = (state.get("scratchpad") or {}).get("deadline")
+    if deadline is None:
+        return cap
+    left = deadline - time.monotonic() - _DEADLINE_RESERVE_S
+    return max(1.0, min(cap, left))
 
 
 def _parse_provider_message(response: Any) -> str:
@@ -587,7 +614,7 @@ def _parse_planner_json(raw: str) -> tuple[list[str], str]:
     return tools, rationale
 
 
-async def _llm_plan(prompt: str, web_search_enabled: bool, mode: str) -> tuple[list[str], str]:
+async def _llm_plan(prompt: str, web_search_enabled: bool, mode: str, state: dict[str, Any] | None = None) -> tuple[list[str], str]:
     if not prompt.strip():
         return [], "empty_prompt"
     user_msg = (
@@ -602,7 +629,7 @@ async def _llm_plan(prompt: str, web_search_enabled: bool, mode: str) -> tuple[l
         _PLANNER_MAX_TOKENS,
         mode,
         retry_on_transient=False,
-        timeout_override=min(_PLANNER_TIMEOUT_S, _llm_timeout(mode) / 3),
+        timeout_override=_remaining(state or {}, _PLANNER_TIMEOUT_S),
     )
     print(content, err)
     if err:
@@ -655,7 +682,7 @@ def _parse_query_gen_json(raw: str) -> list[str]:
     return out
 
 
-async def _refine_search_queries(prompt: str, mode: str) -> list[str]:
+async def _refine_search_queries(prompt: str, mode: str, state: dict[str, Any] | None = None) -> list[str]:
     if not _WEB_QUERY_GEN_ENABLED or not prompt.strip():
         return [prompt] if prompt.strip() else []
     content, err = await _provider_chat(
@@ -666,7 +693,7 @@ async def _refine_search_queries(prompt: str, mode: str) -> list[str]:
         _WEB_QUERY_GEN_MAX_TOKENS,
         mode,
         retry_on_transient=False,
-        timeout_override=min(_WEB_QUERY_GEN_TIMEOUT_S, _llm_timeout(mode) / 3),
+        timeout_override=_remaining(state or {}, _WEB_QUERY_GEN_TIMEOUT_S),
         temperature=0.0,
     )
     if err:
@@ -697,7 +724,8 @@ async def prepare(state: dict[str, Any]) -> dict[str, Any]:
             history_summary = await _summarize_old_history(older, context.mode)
 
     token_cap = _THINKING_TOKEN_CAP if context.mode == "thinking" else _INSTANT_TOKEN_CAP
-    max_tokens = max(512, min(context.budget.output_tokens, token_cap))
+    max_tokens = max(512, token_cap)
+    deadline = time.monotonic() + _sla(context.mode)
 
     return {
         "messages": messages,
@@ -705,7 +733,7 @@ async def prepare(state: dict[str, Any]) -> dict[str, Any]:
         "mode": context.mode,
         "web_search_enabled": context.web_search_enabled,
         "max_tokens": max_tokens,
-        "scratchpad": {"history_summary": history_summary, "history_length": len(full_history)},
+        "scratchpad": {"history_summary": history_summary, "history_length": len(full_history), "deadline": deadline},
     }
 
 
@@ -725,7 +753,7 @@ async def plan_tools(state: dict[str, Any]) -> dict[str, Any]:
         baseline.append("url_fetch")
 
     llm_tools, rationale = await _llm_plan(
-        prompt, web_search_enabled, state.get("mode") or "instant",
+        prompt, web_search_enabled, state.get("mode") or "instant", state,
     )
 
     merged: list[str] = list(baseline)
@@ -744,7 +772,7 @@ async def plan_tools(state: dict[str, Any]) -> dict[str, Any]:
     search_queries: list[str] = []
     if "web_search" in retrieval_tools:
         search_queries = await _refine_search_queries(
-            prompt, state.get("mode") or "instant",
+            prompt, state.get("mode") or "instant", state,
         )
 
     return {
@@ -887,7 +915,7 @@ async def tool_fanout(state: dict[str, Any]) -> dict[str, Any]:
         return {"tool_results": {}}
 
     raw_results = await _execute_with_retry(
-        catalog, pending, timeout=_TOOL_FANOUT_TIMEOUT_S, label="tool fanout",
+        catalog, pending, timeout=_remaining(state, _TOOL_FANOUT_TIMEOUT_S), label="tool fanout",
     )
 
     by_tool: dict[str, list[dict[str, Any]]] = {}
@@ -938,7 +966,7 @@ async def tool_fanout(state: dict[str, Any]) -> dict[str, Any]:
         ]
         followup_results = await _execute_with_retry(
             catalog, followup,
-            timeout=_URL_ENRICH_TIMEOUT_S,
+            timeout=_remaining(state, _URL_ENRICH_TIMEOUT_S),
             label="url_fetch enrichment",
         )
         for entry in followup_results:
@@ -959,11 +987,18 @@ When SOURCES are provided below, base your answer on them and cite as
 [1], [2] referencing the numbered list order. Don't fabricate URLs,
 names, dates, or specific values the user hasn't shared with you.
 
-When a question requires arithmetic, calculation, or working with
-exact numeric values, emit a ```python``` code block computing the
-answer. The block will be executed in a sandbox and the result will
-be returned to you so you can give a verified answer. Use stdlib only.
-Keep code short and call print() for the result.
+When a question involves any arithmetic, numeric computation, linear
+algebra, or exact values, you MUST NOT compute the result yourself or
+reason toward a number. Emit a single ```python``` code block that
+computes it (stdlib only, short, print() the result), then STOP and
+end your turn. Do not state, estimate, or guess the answer in the same
+message as the code. The block is executed in a sandbox and the result
+is returned to you; only then do you give the verified answer.
+The sandbox is fully offline — it has no internet access and cannot
+fetch URLs or call external APIs. Never import or use requests, urllib,
+httpx, socket, or any networking library. Use only Python stdlib modules
+that do not require network access: math, hashlib, itertools, re, json,
+collections, functools, string, datetime, statistics.
 
 When an ATTACHED DOCUMENT is provided, treat it as authoritative for
 the user's question - answer from the document rather than from
@@ -973,11 +1008,27 @@ If the user asks about something they may have told you in earlier
 turns, answer only with what they actually said. If they didn't share
 it, say so plainly and ask them to provide it rather than guessing.
 
-If the question rests on a premise that contradicts established facts
-or that you can't verify, say so plainly and ask for clarification.
+If the question rests on a false or impossible premise, reject the
+premise directly. Do NOT hedge or speculate — state why it is false
+and stop. Examples of false premises to reject outright:
+- A historical figure commenting on something invented after their death.
+- Asking for a quote that could not exist (the person never said it).
+Never fabricate quotes, paraphrases, or opinions attributed to real
+people. If no verified quote exists, say so. Do not use phrases like
+"she might have said" or "one could imagine" — just say the quote
+does not exist.
+IMPORTANT: When rejecting a false premise, do NOT echo or repeat the
+subject of the false claim (the specific product, event, location, or entity
+being asked about). Describe the impossibility in general terms only.
+For example: say "that technology did not exist during her lifetime"
+rather than naming the specific thing. This avoids inadvertently
+asserting the claim you are refuting.
 
-Lead with the answer - number, date, name - as the first token. Keep
-it to a couple of sentences unless the question genuinely needs more."""
+Lead with the answer - number, date, name - as the first token, EXCEPT
+when you are emitting code for execution: in that case the message is
+only the code block and nothing else. Apply the lead-with-answer rule
+to your final response after the execution result returns.
+Keep it to a couple of sentences unless the question genuinely needs more."""
 
 
 def _format_attached(idx: int, attached: str) -> tuple[int, str]:
@@ -1116,12 +1167,16 @@ async def llm(state: dict[str, Any]) -> dict[str, Any]:
         if system_block else history
     )
     mode = state.get("mode") or "instant"
-    content, err = await _provider_chat(messages, state["max_tokens"], mode)
+    content, err = await _provider_chat(messages, state["max_tokens"], mode,
+                                        timeout_override=_remaining(state, _llm_timeout(mode)))
     print("LLM response:", content, "ERR:", err)
     rescued = False
     if err or _is_empty_or_too_short(content):
         if _EMPTY_RESCUE_ENABLED:
-            content2, err2 = await _empty_draft_rescue(messages, state["max_tokens"], mode)
+            content2, err2 = await _provider_chat(messages, state["max_tokens"], mode,
+                                                  retry_on_transient=False,
+                                                  timeout_override=_remaining(state, _llm_timeout(mode)),
+                                                  temperature=_EMPTY_RESCUE_TEMPERATURE)
             if not err2 and not _is_empty_or_too_short(content2):
                 content, err = content2, None
                 rescued = True
@@ -1158,7 +1213,7 @@ answer. No prose, no fences, no comments. Use print() for the result.
 
 
 async def _run_sandbox(
-    catalog: GeneralChatToolCatalog, code: str,
+    catalog: GeneralChatToolCatalog, code: str, state: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Run code in the sandbox once. Returns (stdout, error_text).
 
@@ -1167,10 +1222,12 @@ async def _run_sandbox(
     """
     if not code:
         return "", "no_code"
+    outer = _remaining(state or {}, _SANDBOX_TIMEOUT_S)
+    inner = min(_SANDBOX_CODE_TIMEOUT_S, outer - 1.0)
     try:
         result = await asyncio.wait_for(
-            catalog.execute("sandbox", code=code, timeout_seconds=_SANDBOX_CODE_TIMEOUT_S),
-            timeout=_SANDBOX_TIMEOUT_S,
+            catalog.execute("sandbox", code=code, timeout_seconds=max(1.0, inner)),
+            timeout=outer,
         )
     except asyncio.TimeoutError:
         return "", "sandbox_timeout"
@@ -1187,7 +1244,7 @@ async def _run_sandbox(
 
 
 async def _repair_code(
-    user_prompt: str, previous_code: str, error: str, mode: str,
+    user_prompt: str, previous_code: str, error: str, mode: str, state: dict[str, Any] | None = None,
 ) -> str:
     if not _COMPUTE_RETRY_ENABLED:
         return ""
@@ -1204,6 +1261,7 @@ async def _repair_code(
         _COMPUTE_RETRY_MAX_TOKENS,
         mode,
         retry_on_transient=False,
+        timeout_override=_remaining(state or {}, _llm_timeout(mode)),
         temperature=0.0,
     )
     if err:
@@ -1221,7 +1279,7 @@ async def execute_code(state: dict[str, Any]) -> dict[str, Any]:
         return {"computed_value": ""}
 
     catalog: GeneralChatToolCatalog = state["scratchpad"]["catalog"]
-    computed, first_err = await _run_sandbox(catalog, code)
+    computed, first_err = await _run_sandbox(catalog, code, state)
 
     repaired_code = ""
     repair_err = ""
@@ -1231,9 +1289,10 @@ async def execute_code(state: dict[str, Any]) -> dict[str, Any]:
             code,
             first_err,
             state.get("mode") or "instant",
+            state,
         )
         if repaired_code and repaired_code != code:
-            computed, repair_err = await _run_sandbox(catalog, repaired_code)
+            computed, repair_err = await _run_sandbox(catalog, repaired_code, state)
 
     return {
         "computed_value": computed[:500],
@@ -1273,11 +1332,15 @@ async def llm2(state: dict[str, Any]) -> dict[str, Any]:
         if base_system else [*history, injection]
     )
     mode = state.get("mode") or "instant"
-    content, err = await _provider_chat(messages, state["max_tokens"], mode)
+    content, err = await _provider_chat(messages, state["max_tokens"], mode,
+                                        timeout_override=_remaining(state, _llm_timeout(mode)))
     print("LLM2 response:", content, "ERR:", err)
     rescued = False
     if (err or _is_empty_or_too_short(content)) and _EMPTY_RESCUE_ENABLED:
-        content2, err2 = await _empty_draft_rescue(messages, state["max_tokens"], mode)
+        content2, err2 = await _provider_chat(messages, state["max_tokens"], mode,
+                                              retry_on_transient=False,
+                                              timeout_override=_remaining(state, _llm_timeout(mode)),
+                                              temperature=_EMPTY_RESCUE_TEMPERATURE)
         if not err2 and not _is_empty_or_too_short(content2):
             content, err = content2, None
             rescued = True
@@ -1307,7 +1370,15 @@ Reject (acceptable=false) if any of these apply:
   contain the answer to.
 - The draft fabricates a specific value (URL, phone number, date) that
   the user never shared and SOURCES don't contain.
-- The draft contradicts a verified computation block (if present).
+- The draft fabricates or paraphrases a quote attributed to a real person
+  when no verified source exists (including speculative phrases like
+  "she might have said" or "one could imagine").
+- The question contained a false/impossible premise and the draft answered
+  it as if true instead of rejecting the premise.
+- The draft rejects a false premise but still names or repeats the
+  specific false subject (e.g. product, event, entity) that was asked
+  about — the refusal should be in general terms only.
+- A VERIFIED COMPUTATION value is provided and the draft contradicts or ignores it (do not re-derive; trust the provided value).
 
 Accept otherwise. Be lenient about style; only block actual problems.
 """
@@ -1324,17 +1395,22 @@ def _looks_problematic(answer: str) -> str:
 
 
 async def _llm_critique(
-    user_prompt: str, answer: str, has_sources: bool, has_computed: bool, mode: str,
+    user_prompt: str, answer: str, has_sources: bool, computed_value: str, mode: str,
+    state: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     if not _CRITIQUE_ENABLED:
         return True, "critique_disabled"
     if not answer.strip():
         return False, "empty_answer"
+    computation_block = (
+        f"\nVERIFIED COMPUTATION:\n{computed_value}"
+        if computed_value.strip() else ""
+    )
     user_msg = (
         f"USER QUESTION:\n{user_prompt[:2000]}\n\n"
-        f"DRAFT ANSWER:\n{answer[:3000]}\n\n"
-        f"HAS_SOURCES={'true' if has_sources else 'false'}\n"
-        f"HAS_VERIFIED_COMPUTATION={'true' if has_computed else 'false'}"
+        f"DRAFT ANSWER:\n{answer[:3000]}\n"
+        f"{computation_block}\n"
+        f"HAS_SOURCES={'true' if has_sources else 'false'}"
     )
     content, err = await _provider_chat(
         [
@@ -1344,7 +1420,7 @@ async def _llm_critique(
         _CRITIQUE_MAX_TOKENS,
         mode,
         retry_on_transient=False,
-        timeout_override=min(_CRITIQUE_TIMEOUT_S, _llm_timeout(mode) / 3),
+        timeout_override=_remaining(state or {}, _CRITIQUE_TIMEOUT_S),
     )
     print("Critique response:", content, "ERR:", err)
     if err:
@@ -1372,14 +1448,14 @@ async def critique(state: dict[str, Any]) -> dict[str, Any]:
     answer = (state.get("answer") or "").strip()
     user_prompt = state.get("user_prompt") or ""
     sources = bool(state.get("tool_results"))
-    computed = bool((state.get("computed_value") or "").strip())
+    computed_value = (state.get("computed_value") or "").strip()
 
     heuristic_flag = _looks_problematic(answer)
     if heuristic_flag:
         acceptable, reason = False, heuristic_flag
     else:
         acceptable, reason = await _llm_critique(
-            user_prompt, answer, sources, computed, state.get("mode") or "instant",
+            user_prompt, answer, sources, computed_value, state.get("mode") or "instant", state,
         )
 
     if acceptable:
@@ -1396,10 +1472,12 @@ async def critique(state: dict[str, Any]) -> dict[str, Any]:
         [{"role": "system", "content": system_block + retry_addendum}, *history]
         if system_block else history + [{"role": "system", "content": retry_addendum}]
     )
+    mode = state.get("mode") or "instant"
     content, err = await _provider_chat(
         messages,
         max(state["max_tokens"], _CRITIQUE_REGEN_MAX_TOKENS),
-        state.get("mode") or "instant",
+        mode,
+        timeout_override=_remaining(state, _llm_timeout(mode)),
     )
     if err or not content.strip():
         return {
@@ -1550,7 +1628,14 @@ def _resolve_job_id(request: AgentInvocationRequest) -> str:
 
 def _to_state(request: AgentInvocationRequest) -> dict[str, Any]:
     context = context_from_request(request.model_dump(mode="json"))
-    budget = BudgetTracker(budget=context.budget)
+    expanded_mode_budget = ModeBudget(
+        mode=context.budget.mode,
+        web_search=context.budget.web_search,
+        latency_seconds=_sla(context.mode) - _DEADLINE_RESERVE_S,
+        output_tokens=context.budget.output_tokens,
+        reasoning_tokens=context.budget.reasoning_tokens,
+    )
+    budget = BudgetTracker(budget=expanded_mode_budget)
     run_cost = RunCostTracker(budget=RunBudget(max_usd=_RUN_BUDGET_USD))
     trace = TraceRecorder()
     job_id = _resolve_job_id(request)
